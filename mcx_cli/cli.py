@@ -3231,6 +3231,11 @@ def init_git_repo(
         _warn_fail("git init", res)
         return
 
+    res = _run_git(["symbolic-ref", "HEAD", "refs/heads/main"])
+    if res.returncode != 0:
+        _warn_fail("git symbolic-ref HEAD refs/heads/main", res)
+        return
+
     for key, fallback in (("user.name", "mcx-cli"), ("user.email", "mcx-cli@local")):
         cfg_res = _run_git(["config", key])
         if cfg_res.returncode != 0 or not cfg_res.stdout.strip():
