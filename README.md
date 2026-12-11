@@ -1,0 +1,138 @@
+# MCX-CLI
+
+`mcx-cli` 是一个跨平台（**Linux / WSL2 & Windows**）的 NXP MCUXpresso SDK 命令行交互式工程检索、导出与构建辅助工具。它通过终端 TUI 快速完成 SDK 扫描、Board/Example 检索与工程导出，摆脱大型 IDE 启动与索引卡顿，并自动生成对应平台的编译脚本、烧录辅助脚本、VS Code 兼容配置与干净的 Git 基线。
+
+> 编译工具链与底层环境部署请参考：[ENV_SETUP.md](ENV_SETUP.md)
+
+---
+
+## 核心特性
+
+- **双平台原生支持（Windows + Linux/WSL2）**：
+  - 安装 `mcx-cli` wheel 后在 Linux 与 Windows 均可直接运行。
+  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`help.sh` 与 `help.md`（同时保留 Windows 端 `JLink.exe` / `blhost.exe` 烧录路径）。
+  - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`help.bat` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
+- **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
+- **6 步无闪烁 TUI 向导**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64）。
+- **三种导出模式 & 清晰目录命名**：自动按 `<board>_<example>_<type>` 命名默认输出目录：
+  - `repo` (`_rp`)：零拷贝直接引用原 SDK；
+  - `freestanding` (`_fs`)：调用 `west export_app` 拷贝应用源码并引用 SDK 驱动/库；
+  - `standalone` (`_sta`)：调用 `west build -t standalone_project` 原地生成完全脱离 SDK 的独立工程。
+- **开箱即用 Git 基线**：导出完成后自动生成仅针对编译产物与中间文件的 `.gitignore`，并执行 `git init` -> `git add -A` -> `git commit` 建立干净基线，方便后续通过 `git diff` 追踪修改。
+- **IDE 兼容**：自动生成 `.vscode/`（`mcuxpresso-tools.json`、`settings.json`、`c_cpp_properties.json`、`tasks.json`、`launch.json`）、`CMakePresets.json` 与 `mcux_include.json`。
+
+---
+
+## 安装与打包
+
+确保当前 Python 版本 `>= 3.10`（Windows 下会自动安装 `windows-curses`）：
+
+```bash
+# 方式 1：直接从源码目录安装
+python -m pip install .
+
+# 方式 2：开发模式安装（修改源码即时生效）
+python -m pip install -e .
+
+# 方式 3：构建纯 Python 通用 wheel（产出 dist/mcx_cli-0.1.0-py3-none-any.whl）
+python -m pip install --upgrade build
+python -m build --wheel
+python -m pip install dist/mcx_cli-0.1.0-py3-none-any.whl
+```
+
+> **提示**：如未提前安装 SDK Python 依赖，建议按所用 SDK 补装：
+> `python -m pip install -r <SDK_PATH>/mcuxsdk/scripts/requirements.txt`
+
+---
+
+## 快速上手
+
+### 1. 初始化 SDK 搜索路径（`mcx-cli init`）
+
+配置会持久化保存在 `~/.mcx-cli/config.json`（Windows 下为 `%USERPROFILE%\.mcx-cli\config.json`）：
+
+```bash
+# 交互式初始化（支持 Linux /mnt/... 或 Windows D:\... 路径）
+mcx-cli init
+
+# 非交互式一键配置（自动扫描深度 <= 2 的 SDK 目录）
+mcx-cli init /mnt/d/NXP/SDK --default-sdk /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC -j 24
+
+# 查看当前配置与识别到的 SDK 列表
+mcx-cli init --show
+```
+
+### 2. 环境自检（`mcx-cli --check`）
+
+```bash
+mcx-cli --check
+```
+
+确认输出中的 `ARMGCC_DIR`、`ninja`、`ruby`、SDK 列表与 SQLite 缓存均已就绪。
+
+### 3. 启动导出向导
+
+```bash
+mcx-cli              # 启动 6 步交互式导出向导
+mcx-cli -j 24        # 本次覆盖默认编译/导出并行度为 -j24
+mcx-cli --refresh    # 强制重建当前选中 SDK 的 SQLite 例程索引缓存
+```
+
+向导流程：
+1. **选择 SDK**：自动识别并标注默认 SDK；
+2. **选择 Board**：不区分大小写模糊过滤（单板 SDK 自动跳过）；
+3. **选择 Example**：关键字即时过滤（`Ctrl+R` 可强制重建索引，`ESC` 回退）；
+4. **选择导出类型**：`repo` / `freestanding` / `standalone`；
+5. **设置导出目录**：默认 `<当前目录>/<board>_<example>_<rp|fs|sta>`；
+6. **汇总确认**：按 `j` 调整线程数，按 `Enter` / `y` 完成导出。
+
+---
+
+## 导出工程后的日常使用
+
+进入导出目录（以 `<board>_<example>_sta` 为例）：
+
+### Linux / WSL2
+
+```bash
+./build_debug.sh         # 编译 Debug 版本（支持 -j N 覆盖并行度）
+./build_release.sh       # 编译 Release 版本
+./clean.sh               # 清理构建产物
+
+./help.sh                # 查看工程信息与 Windows 端 JLink / blhost 烧录命令
+./help.sh --size         # 查看 Flash / RAM 占用汇总及各段大小
+./help.sh --bin          # 将当前 ELF 转换为 BIN 文件
+```
+
+### Windows
+
+```bat
+build_debug.bat          # 编译 Debug 版本（支持 -j N 覆盖并行度）
+build_release.bat        # 编译 Release 版本
+clean.bat                # 清理构建产物
+
+help.bat                 # 查看工程信息与 JLink / blhost 烧录命令
+help.bat --size          # 查看 Flash / RAM 占用汇总及各段大小
+help.bat --bin           # 将当前 ELF 转换为 BIN 文件
+```
+
+> **Windows 环境变量提示**：直接运行 `help.bat --size` / `help.bat --bin` 时，若工具链命令不在当前 `PATH` 中，脚本会自动探测并临时注入 `%ARMGCC_DIR%\bin`；若需在终端直接手动调用 `arm-none-eabi-objcopy` / `arm-none-eabi-size`，请将 `%ARMGCC_DIR%\bin` 加入 Windows `PATH`（或按导出结束提示设置临时环境变量，详见 [ENV_SETUP.md](ENV_SETUP.md)）。
+
+> **增量编译小技巧**：SDK 原生的 `standalone` 构建脚本每次运行都会清空 `CMakeFiles` 并重新运行 `cmake`。首次运行完 `build_debug.sh` / `build_debug.bat` 后，日常修改代码只需直接执行 `ninja -j24` 即可快速增量编译。
+
+---
+
+## 仓库结构
+
+```text
+mcx-cli/
+├── mcx_cli/
+│   ├── __init__.py          # 包版本信息
+│   ├── __main__.py          # python -m mcx_cli 入口
+│   └── cli.py               # 主程序（TUI、SQLite 索引、双平台导出与脚本生成）
+├── scripts/
+│   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本
+├── pyproject.toml           # PEP 621 / Hatchling 打包配置（支持跨平台 .whl）
+├── ENV_SETUP.md             # Linux/WSL2 详细环境部署与 Windows 极简配置说明
+└── README.md                # 本使用说明
+```

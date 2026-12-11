@@ -1,0 +1,13 @@
+# Python build & packaging artifacts
+build/
+dist/
+*.egg-info/
+*.whl
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments & local caches
+.venv/
+venv/
+.cache/
