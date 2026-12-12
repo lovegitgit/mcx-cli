@@ -24,7 +24,7 @@ import sys
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -49,6 +49,71 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 INDEX_FILENAME = ".mcx_cli_index.db"
 INDEX_SCHEMA_VERSION = "1"
 DEFAULT_JOBS = 10
+DEFAULT_THEME = "dark"
+VALID_THEMES = ("dark", "auto", "light", "classic")
+VALID_COLOR_KEYS = (
+    "title",
+    "selected_fg",
+    "selected_bg",
+    "selected_bold",
+    "selected_reverse",
+    "accent",
+    "hint",
+    "error",
+)
+VALID_COLOR_NAMES = (
+    "default",
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+)
+THEME_PRESETS: Dict[str, Dict[str, object]] = {
+    "dark": {
+        "title": "cyan",
+        "selected_fg": "white",
+        "selected_bg": "blue",
+        "selected_bold": True,
+        "selected_reverse": False,
+        "accent": "green",
+        "hint": "yellow",
+        "error": "red",
+    },
+    "auto": {
+        "title": "cyan",
+        "selected_fg": "default",
+        "selected_bg": "default",
+        "selected_bold": True,
+        "selected_reverse": True,
+        "accent": "green",
+        "hint": "yellow",
+        "error": "red",
+    },
+    "light": {
+        "title": "blue",
+        "selected_fg": "white",
+        "selected_bg": "blue",
+        "selected_bold": True,
+        "selected_reverse": False,
+        "accent": "green",
+        "hint": "magenta",
+        "error": "red",
+    },
+    "classic": {
+        "title": "cyan",
+        "selected_fg": "black",
+        "selected_bg": "cyan",
+        "selected_bold": False,
+        "selected_reverse": False,
+        "accent": "green",
+        "hint": "yellow",
+        "error": "red",
+    },
+}
 
 DEFAULT_TOOLCHAIN_CANDIDATES = [
     Path.home() / "opt" / "arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi",
@@ -94,6 +159,8 @@ class AppConfig:
     sdk_search_paths: List[Path]
     default_sdk: Optional[Path] = None
     default_jobs: int = DEFAULT_JOBS
+    theme: str = DEFAULT_THEME
+    colors: Dict[str, str] = field(default_factory=dict)
     from_file: bool = False
 
 
@@ -389,10 +456,26 @@ def load_config() -> AppConfig:
         raw_jobs = data.get("default_jobs", DEFAULT_JOBS)
         default_jobs = int(raw_jobs) if isinstance(raw_jobs, (int, str)) and int(raw_jobs) >= 1 else DEFAULT_JOBS
 
+        raw_theme = data.get("theme", DEFAULT_THEME)
+        theme = raw_theme.strip().lower() if isinstance(raw_theme, str) and raw_theme.strip().lower() in VALID_THEMES else DEFAULT_THEME
+
+        parsed_colors: Dict[str, str] = {}
+        raw_colors = data.get("colors")
+        if isinstance(raw_colors, dict):
+            for k, v in raw_colors.items():
+                if k not in VALID_COLOR_KEYS:
+                    continue
+                if isinstance(v, bool):
+                    parsed_colors[k] = "true" if v else "false"
+                elif isinstance(v, str) and v.strip():
+                    parsed_colors[k] = v.strip().lower()
+
         return AppConfig(
             sdk_search_paths=parsed_paths,
             default_sdk=default_sdk,
             default_jobs=default_jobs,
+            theme=theme,
+            colors=parsed_colors,
             from_file=True,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -413,8 +496,11 @@ def save_config(cfg: AppConfig) -> Path:
         "sdk_search_paths": [str(p) for p in cfg.sdk_search_paths],
         "default_sdk": str(cfg.default_sdk) if cfg.default_sdk else None,
         "default_jobs": max(1, cfg.default_jobs),
+        "theme": cfg.theme if cfg.theme in VALID_THEMES else DEFAULT_THEME,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if cfg.colors:
+        payload["colors"] = dict(cfg.colors)
     CONFIG_FILE.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return CONFIG_FILE
 
@@ -855,16 +941,256 @@ def filter_items(items, query: str, text_fn):
 # Single-session seamless Curses TUI (Steps 1 to 6 without leaving curses)
 # ---------------------------------------------------------------------------
 
-def init_colors() -> None:
-    if not curses.has_colors():
+_SELECTED_ATTR: int = 0
+
+
+def _parse_bool_flag(raw: object, default: bool) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
+def resolve_theme_spec(
+    theme: str = DEFAULT_THEME,
+    custom_colors: Optional[Dict[str, str]] = None,
+) -> Dict[str, object]:
+    """Merge a built-in theme preset with optional custom color overrides."""
+    theme_key = theme.strip().lower() if isinstance(theme, str) else DEFAULT_THEME
+    if theme_key not in THEME_PRESETS:
+        theme_key = DEFAULT_THEME
+    spec: Dict[str, object] = dict(THEME_PRESETS[theme_key])
+
+    if custom_colors:
+        for key in ("title", "selected_fg", "selected_bg", "accent", "hint", "error"):
+            val = custom_colors.get(key)
+            if isinstance(val, str):
+                cname = val.strip().lower()
+                if cname in VALID_COLOR_NAMES:
+                    spec[key] = cname
+        if "selected_bold" in custom_colors:
+            spec["selected_bold"] = _parse_bool_flag(custom_colors["selected_bold"], bool(spec["selected_bold"]))
+        if "selected_reverse" in custom_colors:
+            spec["selected_reverse"] = _parse_bool_flag(custom_colors["selected_reverse"], bool(spec["selected_reverse"]))
+    return spec
+
+
+def selected_attr() -> int:
+    if _SELECTED_ATTR:
+        return _SELECTED_ATTR
+    if curses is not None:
+        return curses.A_REVERSE | curses.A_BOLD
+    return 0
+
+
+def init_colors(
+    theme: str = DEFAULT_THEME,
+    custom_colors: Optional[Dict[str, str]] = None,
+) -> None:
+    global _SELECTED_ATTR
+    if curses is None:
+        _SELECTED_ATTR = 0
         return
+    if not curses.has_colors():
+        _SELECTED_ATTR = curses.A_REVERSE | curses.A_BOLD
+        return
+
+    spec = resolve_theme_spec(theme, custom_colors)
     curses.start_color()
     curses.use_default_colors()
-    curses.init_pair(1, curses.COLOR_CYAN, -1)
-    curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
-    curses.init_pair(3, curses.COLOR_GREEN, -1)
-    curses.init_pair(4, curses.COLOR_YELLOW, -1)
-    curses.init_pair(5, curses.COLOR_RED, -1)
+    color_map = {
+        "default": -1,
+        "black": curses.COLOR_BLACK,
+        "red": curses.COLOR_RED,
+        "green": curses.COLOR_GREEN,
+        "yellow": curses.COLOR_YELLOW,
+        "blue": curses.COLOR_BLUE,
+        "magenta": curses.COLOR_MAGENTA,
+        "cyan": curses.COLOR_CYAN,
+        "white": curses.COLOR_WHITE,
+    }
+    curses.init_pair(1, color_map[str(spec["title"])], -1)
+    curses.init_pair(2, color_map[str(spec["selected_fg"])], color_map[str(spec["selected_bg"])])
+    curses.init_pair(3, color_map[str(spec["accent"])], -1)
+    curses.init_pair(4, color_map[str(spec["hint"])], -1)
+    curses.init_pair(5, color_map[str(spec["error"])], -1)
+
+    attr = (curses.color_pair(2) | curses.A_REVERSE) if spec["selected_reverse"] else curses.color_pair(2)
+    if spec["selected_bold"]:
+        attr |= curses.A_BOLD
+    _SELECTED_ATTR = attr
+
+
+THEME_DESCRIPTIONS: Dict[str, str] = {
+    "dark": "深色终端高对比度 (白字蓝底选中，默认推荐)",
+    "auto": "深浅色终端通用反色 (A_REVERSE 自适应反显)",
+    "light": "浅色/白色背景终端 (深蓝标题 + 白字蓝底选中)",
+    "classic": "经典青色风格 (黑字青底，去除粗体避免发灰)",
+}
+
+
+def _enable_win_ansi() -> None:
+    """Best-effort enable ANSI escape processing on Windows consoles."""
+    if not IS_WINDOWS or not sys.stdout.isatty():
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def _ansi_style(
+    fg: str = "default",
+    bg: str = "default",
+    bold: bool = False,
+    reverse: bool = False,
+) -> str:
+    fg_map = {
+        "black": "30",
+        "red": "31",
+        "green": "32",
+        "yellow": "33",
+        "blue": "34",
+        "magenta": "35",
+        "cyan": "36",
+        "white": "37",
+    }
+    bg_map = {
+        "black": "40",
+        "red": "41",
+        "green": "42",
+        "yellow": "43",
+        "blue": "44",
+        "magenta": "45",
+        "cyan": "46",
+        "white": "47",
+    }
+    codes: List[str] = []
+    if bold:
+        codes.append("1")
+    if reverse:
+        codes.append("7")
+    if fg in fg_map:
+        codes.append(fg_map[fg])
+    if bg in bg_map:
+        codes.append(bg_map[bg])
+    return f"\x1b[{';'.join(codes)}m" if codes else ""
+
+
+def format_theme_preview(
+    theme: str,
+    custom_colors: Optional[Dict[str, str]] = None,
+) -> str:
+    """Return a multi-line ANSI-colored preview showing text, selection, and warning styles."""
+    spec = resolve_theme_spec(theme, custom_colors)
+    reset = "\x1b[0m"
+
+    def _paint(text: str, style: str) -> str:
+        return f"{style}{text}{reset}" if style else text
+
+    title_s = _ansi_style(fg=str(spec["title"]), bold=True)
+    hint_s = _ansi_style(fg=str(spec["hint"]))
+    sel_s = _ansi_style(
+        fg=str(spec["selected_fg"]),
+        bg=str(spec["selected_bg"]),
+        bold=bool(spec["selected_bold"]),
+        reverse=bool(spec["selected_reverse"]),
+    )
+    accent_s = _ansi_style(fg=str(spec["accent"]))
+    err_s = _ansi_style(fg=str(spec["error"]), bold=True)
+
+    lines = [
+        "     " + _paint("MCX-CLI — Step 1/6: 标题示例 (Title)", title_s),
+        "     " + _paint("操作提示: [↑/↓] 移动  [Enter] 确认  [ESC] 返回 (Hint)", hint_s),
+        "      1. frdmkw43_hello_world_sta        (普通文本 / 未选中待选项)",
+        "     " + _paint(" 2. kw47loc_wireless_uart_sta      (当前选中高亮项)         ", sel_s),
+        "     " + _paint("当前路径: D:\\work\\kw47loc_wireless_uart_sta (强调文本)", accent_s),
+        "     " + _paint("[警告/错误] 未检测到有效 Board 示例文本 (Warning/Error)", err_s),
+    ]
+    return "\n".join(lines)
+
+
+def tui_select_theme(stdscr, current_theme: str = DEFAULT_THEME) -> Optional[str]:
+    """Interactive TUI theme picker with live single-template color preview."""
+    curses.curs_set(0)
+    idx = VALID_THEMES.index(current_theme) if current_theme in VALID_THEMES else 0
+
+    while True:
+        active_theme = VALID_THEMES[idx]
+        init_colors(theme=active_theme)
+        clear_screen(stdscr)
+        max_y, max_x = stdscr.getmaxyx()
+
+        safe_addstr(stdscr, 0, 1, "MCX-CLI — 选择默认 TUI 配色主题 (实时预览)", curses.A_BOLD | curses.color_pair(1))
+        safe_addstr(
+            stdscr,
+            1,
+            1,
+            "操作: [↑/↓] 或 [1-4] 切换主题实时变色  [Enter] 确认保存  [ESC / q] 保持原配置",
+            curses.color_pair(4),
+        )
+        safe_addstr(stdscr, 2, 1, "-" * max(10, max_x - 3))
+
+        for i, t_name in enumerate(VALID_THEMES):
+            y = 3 + i
+            cur_tag = " [当前]" if t_name == current_theme else ""
+            line = f"  {i + 1}. {t_name:<8}{cur_tag} — {THEME_DESCRIPTIONS.get(t_name, '')}"
+            if i == idx:
+                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
+            else:
+                safe_addstr(stdscr, y, 1, line)
+
+        sep_y = 3 + len(VALID_THEMES) + 1
+        safe_addstr(stdscr, sep_y, 1, "-" * max(10, max_x - 3))
+        preview_y = sep_y + 1
+        safe_addstr(
+            stdscr,
+            preview_y,
+            1,
+            f"实时效果预览 — 当前主题: {active_theme}",
+            curses.A_BOLD | curses.color_pair(1),
+        )
+
+        preview_rows = [
+            ("  MCX-CLI — Step 1/6: 标题示例 (Title)", curses.A_BOLD | curses.color_pair(1), False),
+            ("  操作提示: [↑/↓] 移动  [Enter] 确认  [ESC] 返回 (Hint)", curses.color_pair(4), False),
+            ("   1. frdmkw43_hello_world_sta        (普通文本 / 未选中待选项)", 0, False),
+            ("   2. kw47loc_wireless_uart_sta      (当前选中高亮项)", selected_attr(), True),
+            ("  当前路径: D:\\work\\kw47loc_wireless_uart_sta (强调文本)", curses.color_pair(3), False),
+            ("  [警告/错误] 未检测到有效 Board 示例文本 (Warning/Error)", curses.color_pair(5) | curses.A_BOLD, False),
+        ]
+        for offset, (p_text, p_attr, full_bar) in enumerate(preview_rows, start=1):
+            row_y = preview_y + offset
+            if row_y >= max_y - 1:
+                break
+            rendered = pad_to_width(p_text, max(10, max_x - 3)) if full_bar else p_text
+            safe_addstr(stdscr, row_y, 1, rendered, p_attr)
+
+        stdscr.refresh()
+        key = stdscr.get_wch()
+        if key in (curses.KEY_UP, "k", "K"):
+            idx = (idx - 1) % len(VALID_THEMES)
+        elif key in (curses.KEY_DOWN, "j", "J"):
+            idx = (idx + 1) % len(VALID_THEMES)
+        elif isinstance(key, str) and key in "1234":
+            num = int(key) - 1
+            if num < len(VALID_THEMES):
+                idx = num
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            return active_theme
+        elif key in ("\x1b", "q", "Q"):
+            return None
 
 
 def tui_select_sdk(stdscr, sdks: List[SdkInfo], init_idx: int = 0) -> Tuple[str, Optional[SdkInfo], int]:
@@ -900,7 +1226,7 @@ def tui_select_sdk(stdscr, sdks: List[SdkInfo], init_idx: int = 0) -> Tuple[str,
             line = f" {item_idx + 1:>2}. {tag}{sdk.name:<28} ({extra})  {sdk.path}"
             y = list_top + row
             if item_idx == idx:
-                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), curses.color_pair(2) | curses.A_BOLD)
+                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
             else:
                 attr = curses.color_pair(5) if sdk.is_legacy else 0
                 safe_addstr(stdscr, y, 1, line, attr)
@@ -1059,7 +1385,7 @@ def tui_fuzzy_select(
                         y,
                         1,
                         pad_to_width(line, max(10, max_x - 3)),
-                        curses.color_pair(2) | curses.A_BOLD,
+                        selected_attr(),
                     )
                 else:
                     safe_addstr(stdscr, y, 1, line)
@@ -1194,7 +1520,7 @@ def tui_select_export_type(stdscr, sdk: SdkInfo, board: str, ex: ExampleInfo, in
             y = 5 + i * 2
             line = f"  {i + 1}. {desc}"
             if i == idx:
-                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), curses.color_pair(2) | curses.A_BOLD)
+                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
             else:
                 safe_addstr(stdscr, y, 1, line)
 
@@ -1409,7 +1735,7 @@ def tui_select_jobs(stdscr, current_jobs: int) -> Optional[int]:
                 break
             line = f"  {i + 1}. {desc}"
             if i == idx:
-                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), curses.color_pair(2) | curses.A_BOLD)
+                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
             else:
                 safe_addstr(stdscr, y, 1, line)
 
@@ -1531,7 +1857,7 @@ def tui_confirm_summary(
                 break
             line = f"  {label}"
             if i == sel_idx:
-                safe_addstr(stdscr, y + i, 1, pad_to_width(line, max(10, max_x - 3)), curses.color_pair(2) | curses.A_BOLD)
+                safe_addstr(stdscr, y + i, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
             else:
                 safe_addstr(stdscr, y + i, 1, line)
 
@@ -1564,8 +1890,10 @@ def run_tui_wizard(
     sdks: List[SdkInfo],
     initial_refresh: bool = False,
     initial_jobs: int = DEFAULT_JOBS,
+    theme: str = DEFAULT_THEME,
+    custom_colors: Optional[Dict[str, str]] = None,
 ) -> Optional[ExportPlan]:
-    init_colors()
+    init_colors(theme=theme, custom_colors=custom_colors)
     step = 1
     sdk_idx = 0
     chosen_sdk: Optional[SdkInfo] = None
@@ -3392,6 +3720,7 @@ def _print_config_summary(cfg: AppConfig, sdks: List[SdkInfo]) -> None:
     print(f"MCX-CLI 配置状态 ({status})")
     print(f"  配置文件 : {CONFIG_FILE}")
     print(f"  默认 -j  : -j{cfg.default_jobs}")
+    print(f"  TUI 主题 : {cfg.theme}{' (含自定义 colors)' if cfg.colors else ''}")
     print(f"  默认 SDK : {cfg.default_sdk if cfg.default_sdk else '未指定 (自动选择首个可用 SDK)'}")
     print("  搜索路径 :")
     for p in cfg.sdk_search_paths:
@@ -3411,6 +3740,7 @@ def run_init(
     sdk_dirs: Optional[List[str]] = None,
     default_sdk: Optional[str] = None,
     jobs: Optional[int] = None,
+    theme: Optional[str] = None,
     show_only: bool = False,
 ) -> int:
     cur_cfg = load_config()
@@ -3449,10 +3779,13 @@ def run_init(
 
         chosen_default = normalize_user_path(default_sdk) if default_sdk else None
         chosen_jobs = jobs if jobs is not None else cur_cfg.default_jobs
+        chosen_theme = theme if theme in VALID_THEMES else cur_cfg.theme
         temp_cfg = AppConfig(
             sdk_search_paths=valid_paths,
             default_sdk=chosen_default,
             default_jobs=max(1, chosen_jobs),
+            theme=chosen_theme,
+            colors=dict(cur_cfg.colors),
             from_file=True,
         )
         sdks = discover_sdks(temp_cfg)
@@ -3522,6 +3855,8 @@ def run_init(
         sdk_search_paths=valid_paths,
         default_sdk=normalize_user_path(default_sdk) if default_sdk else cur_cfg.default_sdk,
         default_jobs=jobs if jobs is not None else cur_cfg.default_jobs,
+        theme=theme if theme in VALID_THEMES else cur_cfg.theme,
+        colors=dict(cur_cfg.colors),
         from_file=True,
     )
     sdks = discover_sdks(temp_cfg)
@@ -3566,11 +3901,48 @@ def run_init(
                 break
             print("[错误] 请输入 >= 1 的整数。")
 
+    if theme is None:
+        if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
+            os.environ.setdefault("ESCDELAY", "25")
+            picked_theme = curses.wrapper(tui_select_theme, temp_cfg.theme)
+            if picked_theme is not None:
+                temp_cfg.theme = picked_theme
+            print(f"\n[已选主题] {temp_cfg.theme}")
+        else:
+            _enable_win_ansi()
+            print(f"\n请选择默认 TUI 配色主题（直接按 [Enter] 保留当前 '{temp_cfg.theme}'）:")
+            for i, t_name in enumerate(VALID_THEMES, 1):
+                cur_tag = " [当前]" if t_name == temp_cfg.theme else ""
+                print(f"  {i}. {t_name}{cur_tag} — {THEME_DESCRIPTIONS.get(t_name, '')}")
+            print(f"\n当前主题预览 ({temp_cfg.theme}):")
+            print(format_theme_preview(temp_cfg.theme))
+            while True:
+                try:
+                    t_pick = input(
+                        f"\nTUI 主题编号或名称 [1-{len(VALID_THEMES)}, 默认 {temp_cfg.theme}] > "
+                    ).strip().lower()
+                except EOFError:
+                    t_pick = ""
+                if not t_pick:
+                    break
+                if t_pick.isdigit() and 1 <= int(t_pick) <= len(VALID_THEMES):
+                    temp_cfg.theme = VALID_THEMES[int(t_pick) - 1]
+                    print(f"\n已切换主题预览 ({temp_cfg.theme}):")
+                    print(format_theme_preview(temp_cfg.theme))
+                    break
+                if t_pick in VALID_THEMES:
+                    temp_cfg.theme = t_pick
+                    print(f"\n已切换主题预览 ({temp_cfg.theme}):")
+                    print(format_theme_preview(temp_cfg.theme))
+                    break
+                print(f"[错误] 请输入 1 到 {len(VALID_THEMES)} 之间的编号，或输入 {' / '.join(VALID_THEMES)}。")
+
     sdks = discover_sdks(temp_cfg)
     save_config(temp_cfg)
     print(f"\n[完成] 配置已保存至: {CONFIG_FILE}")
     _print_config_summary(temp_cfg, sdks)
-    print("后续可直接运行 `mcx-cli` 启动交互式工程导出。")
+    print("后续可直接运行以下命令启动交互式工程导出:")
+    print("  mcx-cli")
     return 0
 
 
@@ -3578,6 +3950,7 @@ def run_wizard(
     force_refresh: bool = False,
     initial_jobs: Optional[int] = None,
     cfg: Optional[AppConfig] = None,
+    theme: Optional[str] = None,
 ) -> int:
     os.environ.setdefault("ESCDELAY", "25")
     locale.setlocale(locale.LC_ALL, "")
@@ -3589,7 +3962,7 @@ def run_wizard(
         print(f"[提示] 未在以下目录找到任何 SDK: {searched}")
         if sys.stdin.isatty():
             try:
-                ans = input("是否立即运行 `mcx-cli init` 指定 SDK 安装路径? [Y/n] > ").strip().lower()
+                ans = input("是否立即运行 mcx-cli init 指定 SDK 安装路径? [Y/n] > ").strip().lower()
             except EOFError:
                 ans = "n"
             if ans in ("", "y", "yes"):
@@ -3599,7 +3972,8 @@ def run_wizard(
                 cfg = load_config()
                 sdks = discover_sdks(cfg)
         if not sdks:
-            print("请先运行 `mcx-cli init` 配置 SDK 路径。")
+            print("请先运行以下命令配置 SDK 路径:")
+            print("  mcx-cli init")
             return 1
 
     if curses is None:
@@ -3608,7 +3982,8 @@ def run_wizard(
         return 1
 
     eff_jobs = initial_jobs if initial_jobs is not None else cfg.default_jobs
-    plan = curses.wrapper(run_tui_wizard, sdks, force_refresh, eff_jobs)
+    eff_theme = theme if theme in VALID_THEMES else cfg.theme
+    plan = curses.wrapper(run_tui_wizard, sdks, force_refresh, eff_jobs, eff_theme, cfg.colors)
     if plan is None:
         print("已退出 mcx-cli。")
         return 0
@@ -3651,6 +4026,7 @@ def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) 
     env = build_tool_env(eff_jobs)
     cfg_status = str(CONFIG_FILE) if cfg.from_file else f"{CONFIG_FILE} (未初始化，使用默认路径)"
     print(f"Config   : {cfg_status}")
+    print(f"Theme    : {cfg.theme}{' (custom colors)' if cfg.colors else ''}")
     print(f"SDK paths: {', '.join(str(p) for p in cfg.sdk_search_paths)}")
     print(f"CPU cores: {os.cpu_count()} | CMAKE_BUILD_PARALLEL_LEVEL={env['CMAKE_BUILD_PARALLEL_LEVEL']}")
     print(f"ARMGCC_DIR: {env.get('ARMGCC_DIR', 'NOT FOUND')}")
@@ -3701,6 +4077,12 @@ def main() -> int:
         action="store_true",
         help="检查环境工具版本、SDK 列表及 SQLite 索引耗时（不进入交互界面）",
     )
+    parser.add_argument(
+        "--theme",
+        choices=VALID_THEMES,
+        default=None,
+        help=f"临时指定 TUI 配色主题 (可选: {', '.join(VALID_THEMES)}，默认读取配置或 {DEFAULT_THEME})",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
     init_parser = subparsers.add_parser(
@@ -3730,6 +4112,12 @@ def main() -> int:
         action="store_true",
         help="查看当前 ~/.mcx-cli/config.json 配置及扫描结果",
     )
+    init_parser.add_argument(
+        "--theme",
+        choices=VALID_THEMES,
+        default=None,
+        help=f"设置写入配置的默认 TUI 配色主题 (可选: {', '.join(VALID_THEMES)})",
+    )
 
     args = parser.parse_args()
 
@@ -3742,6 +4130,7 @@ def main() -> int:
             sdk_dirs=args.sdk_dirs,
             default_sdk=args.default_sdk,
             jobs=init_jobs,
+            theme=args.theme,
             show_only=args.show,
         )
 
@@ -3753,7 +4142,7 @@ def main() -> int:
 
     if args.check:
         return run_self_check(jobs=eff_jobs, cfg=cfg)
-    return run_wizard(force_refresh=args.refresh, initial_jobs=eff_jobs, cfg=cfg)
+    return run_wizard(force_refresh=args.refresh, initial_jobs=eff_jobs, cfg=cfg, theme=args.theme)
 
 
 if __name__ == "__main__":
