@@ -13,12 +13,12 @@
   - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`help.sh` 与 `help.md`（同时保留 Windows 端 `JLink.exe` / `blhost.exe` 烧录路径）。
   - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`help.bat` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
 - **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
-- **6 步无闪烁 TUI 向导**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64）。
+- **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64），内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
 - **三种导出模式 & 清晰目录命名**：自动按 `<board>_<example>_<type>` 命名默认输出目录：
   - `repo` (`_rp`)：零拷贝直接引用原 SDK；
   - `freestanding` (`_fs`)：调用 `west export_app` 拷贝应用源码并引用 SDK 驱动/库；
   - `standalone` (`_sta`)：调用 `west build -t standalone_project` 原地生成完全脱离 SDK 的独立工程。
-- **开箱即用 Git 基线**：导出完成后自动生成仅针对编译产物与中间文件的 `.gitignore`，并执行 `git init` -> `git add -A` -> `git commit` 建立干净基线，方便后续通过 `git diff` 追踪修改。
+- **开箱即用 Git 基线**：导出完成后自动生成仅针对编译产物与中间文件的 `.gitignore`，并执行 `git init` -> `git add -A` -> `git commit`（默认分支 `main`）建立干净基线，方便后续通过 `git diff` 追踪修改。
 - **IDE 兼容**：自动生成 `.vscode/`（`mcuxpresso-tools.json`、`settings.json`、`c_cpp_properties.json`、`tasks.json`、`launch.json`）、`CMakePresets.json` 与 `mcux_include.json`。
 
 ---
@@ -73,9 +73,35 @@ mcx-cli --check
 ### 3. 启动导出向导
 
 ```bash
-mcx-cli              # 启动 6 步交互式导出向导
-mcx-cli -j 24        # 本次覆盖默认编译/导出并行度为 -j24
-mcx-cli --refresh    # 强制重建当前选中 SDK 的 SQLite 例程索引缓存
+mcx-cli                # 启动 6 步交互式导出向导
+mcx-cli -j 24          # 本次覆盖默认编译/导出并行度为 -j24
+mcx-cli --theme auto   # 本次临时切换 TUI 主题（dark / auto / light / classic）
+mcx-cli --refresh      # 强制重建当前选中 SDK 的 SQLite 例程索引缓存
+```
+
+### 4. TUI 配色主题与自定义颜色
+
+除 `mcx-cli init` 交互向导中的实时变色预览外，也可通过命令行或编辑 `~/.mcx-cli/config.json`（Windows 为 `%USERPROFILE%\.mcx-cli\config.json`）定制：
+
+```bash
+# 持久化切换默认主题
+mcx-cli init --theme auto
+```
+
+```json
+{
+  "theme": "dark",
+  "colors": {
+    "selected_fg": "white",
+    "selected_bg": "blue",
+    "selected_bold": "true",
+    "selected_reverse": "false",
+    "title": "cyan",
+    "accent": "green",
+    "hint": "yellow",
+    "error": "red"
+  }
+}
 ```
 
 向导流程：
