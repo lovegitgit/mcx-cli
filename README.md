@@ -91,6 +91,7 @@ mcx-cli init --theme auto
 ```json
 {
   "theme": "dark",
+  "example_detail_lines": 3,
   "colors": {
     "selected_fg": "white",
     "selected_bg": "blue",

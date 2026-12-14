@@ -50,6 +50,9 @@ INDEX_FILENAME = ".mcx_cli_index.db"
 INDEX_SCHEMA_VERSION = "1"
 DEFAULT_JOBS = 10
 DEFAULT_THEME = "dark"
+DEFAULT_EXAMPLE_DETAIL_LINES = 3
+MIN_EXAMPLE_DETAIL_LINES = 1
+MAX_EXAMPLE_DETAIL_LINES = 10
 VALID_THEMES = ("dark", "auto", "light", "classic")
 VALID_COLOR_KEYS = (
     "title",
@@ -161,6 +164,7 @@ class AppConfig:
     default_jobs: int = DEFAULT_JOBS
     theme: str = DEFAULT_THEME
     colors: Dict[str, str] = field(default_factory=dict)
+    example_detail_lines: int = DEFAULT_EXAMPLE_DETAIL_LINES
     from_file: bool = False
 
 
@@ -205,6 +209,79 @@ def truncate_to_width(text: str, max_width: int) -> str:
         out.append(ch)
         width += w
     return "".join(out)
+
+
+def _wrap_single_line(
+    line: str,
+    max_width: int,
+    max_lines: Optional[int] = None,
+    ellipsis_on_truncate: bool = False,
+) -> List[str]:
+    """Wrap a single line of text to max_width columns."""
+    if not line or max_width <= 0 or (max_lines is not None and max_lines <= 0):
+        return []
+
+    lines: List[str] = []
+    pos = 0
+    n = len(line)
+    while pos < n and (max_lines is None or len(lines) < max_lines):
+        if lines:
+            while pos < n and line[pos] == " ":
+                pos += 1
+            if pos >= n:
+                break
+
+        if ellipsis_on_truncate and max_lines is not None and len(lines) == max_lines - 1:
+            lines.append(truncate_to_width(line[pos:], max_width))
+            break
+
+        width = 0
+        end = pos
+        last_space = -1
+        while end < n:
+            ch = line[end]
+            cw = char_display_width(ch)
+            if width + cw > max_width:
+                break
+            if ch == " ":
+                last_space = end
+            width += cw
+            end += 1
+
+        if end == n:
+            lines.append(line[pos:])
+            break
+
+        if last_space > pos:
+            lines.append(line[pos:last_space])
+            pos = last_space + 1
+        elif end > pos:
+            lines.append(line[pos:end])
+            pos = end
+        else:
+            lines.append(line[pos : pos + 1])
+            pos += 1
+    return lines
+
+
+def _wrap_text_to_width(text: str, max_width: int, max_lines: int) -> List[str]:
+    """Wrap text to fit within max_width columns across at most max_lines lines."""
+    cleaned = " ".join(text.split())
+    return _wrap_single_line(cleaned, max_width, max_lines=max_lines, ellipsis_on_truncate=True)
+
+
+def _wrap_paragraph_lines(text: str, max_width: int) -> List[str]:
+    """Wrap multi-line text to max_width columns without truncation, preserving blank lines."""
+    if not text or max_width <= 0:
+        return []
+    out: List[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.rstrip()
+        if not stripped:
+            out.append("")
+        else:
+            out.extend(_wrap_single_line(stripped, max_width))
+    return out
 
 
 def pad_to_width(text: str, target_width: int) -> str:
@@ -459,6 +536,16 @@ def load_config() -> AppConfig:
         raw_theme = data.get("theme", DEFAULT_THEME)
         theme = raw_theme.strip().lower() if isinstance(raw_theme, str) and raw_theme.strip().lower() in VALID_THEMES else DEFAULT_THEME
 
+        example_detail_lines = DEFAULT_EXAMPLE_DETAIL_LINES
+        raw_detail_lines = data.get("example_detail_lines", DEFAULT_EXAMPLE_DETAIL_LINES)
+        if not isinstance(raw_detail_lines, bool):
+            try:
+                parsed_detail_lines = int(raw_detail_lines)
+                if MIN_EXAMPLE_DETAIL_LINES <= parsed_detail_lines <= MAX_EXAMPLE_DETAIL_LINES:
+                    example_detail_lines = parsed_detail_lines
+            except (ValueError, TypeError):
+                pass
+
         parsed_colors: Dict[str, str] = {}
         raw_colors = data.get("colors")
         if isinstance(raw_colors, dict):
@@ -476,6 +563,7 @@ def load_config() -> AppConfig:
             default_jobs=default_jobs,
             theme=theme,
             colors=parsed_colors,
+            example_detail_lines=example_detail_lines,
             from_file=True,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -497,6 +585,10 @@ def save_config(cfg: AppConfig) -> Path:
         "default_sdk": str(cfg.default_sdk) if cfg.default_sdk else None,
         "default_jobs": max(1, cfg.default_jobs),
         "theme": cfg.theme if cfg.theme in VALID_THEMES else DEFAULT_THEME,
+        "example_detail_lines": min(
+            MAX_EXAMPLE_DETAIL_LINES,
+            max(MIN_EXAMPLE_DETAIL_LINES, int(cfg.example_detail_lines)),
+        ),
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     if cfg.colors:
@@ -1323,6 +1415,8 @@ def tui_fuzzy_select(
     search_text_fn,
     detail_fn=None,
     allow_refresh: bool = False,
+    detail_lines: int = 1,
+    preview_fn=None,
 ) -> Tuple[str, Optional[object]]:
     curses.curs_set(1)
     query = ""
@@ -1338,6 +1432,8 @@ def tui_fuzzy_select(
         safe_addstr(stdscr, 0, 1, title, curses.A_BOLD | curses.color_pair(1))
         safe_addstr(stdscr, 1, 1, subtitle, curses.color_pair(3))
         hints = "操作: 直接输入关键字过滤(忽略大小写) | [↑/↓] 选择 | [Enter] 确认 | [Ctrl+U] 清空 | [ESC] 返回上一步"
+        if preview_fn is not None:
+            hints += " | [→] 完整简介"
         if allow_refresh:
             hints += " | [Ctrl+R] 重建索引"
         safe_addstr(stdscr, 2, 1, hints, curses.color_pair(4))
@@ -1345,7 +1441,8 @@ def tui_fuzzy_select(
         safe_addstr(stdscr, 4, 1, "-" * max(10, max_x - 3))
 
         list_top = 5
-        footer_lines = 4
+        eff_detail_lines = min(detail_lines, max(1, max_y - list_top - 5)) if detail_lines > 1 else 1
+        footer_lines = (eff_detail_lines + 2) if eff_detail_lines > 1 else 4
         list_height = max(3, max_y - list_top - footer_lines)
 
         if not filtered:
@@ -1390,19 +1487,65 @@ def tui_fuzzy_select(
                 else:
                     safe_addstr(stdscr, y, 1, line)
 
-        status_y = max_y - 3
-        if notice:
-            safe_addstr(stdscr, status_y, 1, notice, curses.color_pair(5) | curses.A_BOLD)
-        elif filtered and detail_fn:
-            safe_addstr(stdscr, status_y, 1, detail_fn(filtered[idx]), curses.color_pair(3))
+        if eff_detail_lines <= 1:
+            status_y = max_y - 3
+            if notice:
+                safe_addstr(stdscr, status_y, 1, notice, curses.color_pair(5) | curses.A_BOLD)
+            elif filtered and detail_fn:
+                detail_val = detail_fn(filtered[idx])
+                status_text = (
+                    str(detail_val[0])
+                    if isinstance(detail_val, (list, tuple)) and detail_val
+                    else str(detail_val or "")
+                )
+                safe_addstr(stdscr, status_y, 1, status_text, curses.color_pair(3))
 
-        safe_addstr(
-            stdscr,
-            max_y - 2,
-            1,
-            f"匹配: {len(filtered)} / {len(items)}   (↑/↓/PgUp/PgDn 翻页, Enter 选中)",
-            curses.A_DIM,
-        )
+            safe_addstr(
+                stdscr,
+                max_y - 2,
+                1,
+                f"匹配: {len(filtered)} / {len(items)}   (↑/↓/PgUp/PgDn 翻页, Enter 选中)",
+                curses.A_DIM,
+            )
+        else:
+            sep_y = max_y - eff_detail_lines - 2
+            meta_y = max_y - eff_detail_lines - 1
+            detail_start_y = max_y - eff_detail_lines
+            avail_w = max(10, max_x - 3)
+
+            safe_addstr(stdscr, sep_y, 1, "-" * avail_w, curses.A_DIM)
+            if notice:
+                safe_addstr(stdscr, meta_y, 1, notice, curses.color_pair(5) | curses.A_BOLD)
+            else:
+                safe_addstr(
+                    stdscr,
+                    meta_y,
+                    1,
+                    f"匹配: {len(filtered)} / {len(items)}   (↑/↓/PgUp/PgDn 翻页, Enter 选中)",
+                    curses.A_DIM,
+                )
+
+            if filtered and detail_fn:
+                detail_val = detail_fn(filtered[idx])
+                rendered_lines: List[Tuple[str, int]] = []
+                if isinstance(detail_val, (list, tuple)):
+                    items_list = [str(x) for x in detail_val if str(x)]
+                    if items_list:
+                        prefix_items = items_list[:-1][: max(0, eff_detail_lines - 1)]
+                        for p_idx, line_text in enumerate(prefix_items):
+                            attr = curses.color_pair(3) if p_idx == 0 else 0
+                            rendered_lines.append((line_text, attr))
+                        rem_budget = eff_detail_lines - len(rendered_lines)
+                        if rem_budget > 0:
+                            last_attr = curses.color_pair(3) if not rendered_lines else 0
+                            for wrapped in _wrap_text_to_width(items_list[-1], avail_w, rem_budget):
+                                rendered_lines.append((wrapped, last_attr))
+                else:
+                    for wrapped in _wrap_text_to_width(str(detail_val), avail_w, eff_detail_lines):
+                        rendered_lines.append((wrapped, curses.color_pair(3)))
+
+                for i, (line_text, attr) in enumerate(rendered_lines[:eff_detail_lines]):
+                    safe_addstr(stdscr, detail_start_y + i, 1, line_text, attr)
 
         cursor_x = min(max_x - 2, 1 + str_display_width(f"搜索 > {query}"))
         try:
@@ -1436,6 +1579,11 @@ def tui_fuzzy_select(
                 notice = "当前无匹配项，无法确认！请修改搜索条件，或按 ESC 返回上一步。"
                 continue
             return "next", filtered[idx]
+        elif key == curses.KEY_RIGHT and preview_fn and filtered:
+            res = preview_fn(stdscr, filtered[idx])
+            curses.curs_set(1)
+            if res == "select":
+                return "next", filtered[idx]
         elif key == "\x1b":
             return "back", None
         elif key == "\x15":
@@ -1474,6 +1622,142 @@ def tui_empty_examples_prompt(stdscr, sdk: SdkInfo, board: str) -> str:
             return "back"
         if key in ("q", "Q"):
             return "quit"
+
+
+def _build_example_detail_lines(
+    sdk: SdkInfo,
+    board: str,
+    ex: ExampleInfo,
+    max_width: int,
+) -> List[Tuple[str, str]]:
+    """Build wrapped metadata, brief, and optional readme lines for an example."""
+    lines: List[Tuple[str, str]] = []
+    meta_rows = [
+        f"例程名称 : {ex.name}",
+        f"目标板卡 : {board} ({ex.core_id or 'single-core'})",
+        f"例程分类 : {ex.category or '-'}",
+        f"构建类型 : {'sysbuild (多核/复合工程)' if ex.has_sysbuild else '单工程'}",
+        f"相对路径 : {ex.rel_path}",
+    ]
+    for row in meta_rows:
+        for wrapped in _wrap_single_line(row, max_width):
+            lines.append((wrapped, "meta"))
+
+    lines.append(("", "body"))
+    lines.append(("[Brief]", "section"))
+    if ex.brief and ex.brief.strip():
+        for wrapped in _wrap_paragraph_lines(ex.brief.strip(), max_width):
+            lines.append((wrapped, "body"))
+    else:
+        lines.append(("(example.yml 未提供 brief 说明)", "dim"))
+
+    readme_path: Optional[Path] = None
+    if sdk.mcuxsdk_dir is not None:
+        ex_dir = sdk.mcuxsdk_dir / ex.rel_path
+        for fname in ("readme.md", "README.md", "readme.txt", "README.txt"):
+            cand = ex_dir / fname
+            if cand.is_file():
+                readme_path = cand
+                break
+
+    lines.append(("", "body"))
+    if readme_path is not None:
+        lines.append((f"[Readme ({readme_path.name})]", "section"))
+        try:
+            with readme_path.open("r", encoding="utf-8", errors="ignore") as f:
+                readme_text = f.read(65536)
+                truncated = bool(f.read(1))
+        except OSError as exc:
+            lines.append((f"(读取 {readme_path.name} 失败: {exc})", "dim"))
+        else:
+            if readme_text.strip():
+                for wrapped in _wrap_paragraph_lines(readme_text, max_width):
+                    lines.append((wrapped, "body"))
+                if truncated:
+                    lines.append(("", "body"))
+                    lines.append(("... (文件内容超过 64 KB，已截断显示)", "dim"))
+            else:
+                lines.append(("(readme 文件为空)", "dim"))
+    else:
+        lines.append(("[Readme]", "section"))
+        lines.append(("(该例程目录下未找到 readme.md / readme.txt)", "dim"))
+
+    return lines
+
+
+def tui_show_example_detail(stdscr, sdk: SdkInfo, board: str, ex: ExampleInfo) -> str:
+    """Display full scrollable metadata, brief, and readme for the selected example."""
+    curses.curs_set(0)
+    scroll = 0
+    cached_w = -1
+    lines: List[Tuple[str, str]] = []
+    style_map = {
+        "section": curses.A_BOLD | curses.color_pair(1),
+        "meta": curses.color_pair(3),
+        "body": 0,
+        "dim": curses.A_DIM,
+    }
+
+    while True:
+        clear_screen(stdscr)
+        max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(10, max_x - 3)
+        if avail_w != cached_w:
+            lines = _build_example_detail_lines(sdk, board, ex, avail_w)
+            cached_w = avail_w
+
+        safe_addstr(stdscr, 0, 1, "MCX-CLI — Example 完整简介", curses.A_BOLD | curses.color_pair(1))
+        safe_addstr(stdscr, 1, 1, f"SDK: {sdk.name} ({sdk.version}) | Board: {board} | {ex.name}", curses.color_pair(3))
+        safe_addstr(
+            stdscr,
+            2,
+            1,
+            "操作: [↑/↓/PgUp/PgDn/Home/End] 滚动 | [← / ESC / q] 返回列表 | [Enter] 直接选中",
+            curses.color_pair(4),
+        )
+        safe_addstr(stdscr, 3, 1, "-" * avail_w, curses.A_DIM)
+
+        body_top = 4
+        body_height = max(3, max_y - body_top - 2)
+        max_scroll = max(0, len(lines) - body_height)
+        scroll = min(max(0, scroll), max_scroll)
+
+        for row in range(body_height):
+            line_idx = scroll + row
+            if line_idx >= len(lines):
+                break
+            text, tag = lines[line_idx]
+            if text:
+                safe_addstr(stdscr, body_top + row, 1, text, style_map.get(tag, 0))
+
+        start_line = (scroll + 1) if lines else 0
+        end_line = min(len(lines), scroll + body_height)
+        safe_addstr(
+            stdscr,
+            max_y - 2,
+            1,
+            f"行 {start_line}-{end_line} / {len(lines)}   (← / ESC 返回搜索列表, Enter 直接选中)",
+            curses.A_DIM,
+        )
+        stdscr.refresh()
+
+        key = stdscr.get_wch()
+        if key in (curses.KEY_UP, "k", "K"):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, "j", "J"):
+            scroll = min(max_scroll, scroll + 1)
+        elif key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - body_height)
+        elif key == curses.KEY_NPAGE:
+            scroll = min(max_scroll, scroll + body_height)
+        elif key == curses.KEY_HOME:
+            scroll = 0
+        elif key == curses.KEY_END:
+            scroll = max_scroll
+        elif key in (curses.KEY_LEFT, "\x1b", "q", "Q"):
+            return "back"
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            return "select"
 
 
 def tui_select_export_type(stdscr, sdk: SdkInfo, board: str, ex: ExampleInfo, init_type: Optional[str] = None) -> Tuple[str, Optional[str]]:
@@ -1892,6 +2176,7 @@ def run_tui_wizard(
     initial_jobs: int = DEFAULT_JOBS,
     theme: str = DEFAULT_THEME,
     custom_colors: Optional[Dict[str, str]] = None,
+    example_detail_lines: int = DEFAULT_EXAMPLE_DETAIL_LINES,
 ) -> Optional[ExportPlan]:
     init_colors(theme=theme, custom_colors=custom_colors)
     step = 1
@@ -1962,8 +2247,13 @@ def run_tui_wizard(
                 ex_list,
                 lambda e: f"{e.name:<36} [{e.core_id or 'single-core':<10}]  {e.rel_path}",
                 lambda e: f"{e.name} {e.core_id} {e.category} {e.rel_path}",
-                lambda e: f"路径: {e.rel_path}" + (f" | {e.brief}" if e.brief else ""),
+                lambda e: [
+                    f"分类: {e.category or '-'} | 核: {e.core_id or 'single-core'}{' | sysbuild' if e.has_sysbuild else ''} | 路径: {e.rel_path}",
+                    f"简介: {' '.join(e.brief.split())}" if e.brief and e.brief.strip() else "简介: (example.yml 未提供 brief 说明)",
+                ],
                 allow_refresh=True,
+                detail_lines=example_detail_lines,
+                preview_fn=lambda scr, e: tui_show_example_detail(scr, chosen_sdk, chosen_board, e),
             )
             if action == "refresh":
                 need_refresh = True
@@ -3721,6 +4011,7 @@ def _print_config_summary(cfg: AppConfig, sdks: List[SdkInfo]) -> None:
     print(f"  配置文件 : {CONFIG_FILE}")
     print(f"  默认 -j  : -j{cfg.default_jobs}")
     print(f"  TUI 主题 : {cfg.theme}{' (含自定义 colors)' if cfg.colors else ''}")
+    print(f"  例程简介 : 底部预留 {cfg.example_detail_lines} 行")
     print(f"  默认 SDK : {cfg.default_sdk if cfg.default_sdk else '未指定 (自动选择首个可用 SDK)'}")
     print("  搜索路径 :")
     for p in cfg.sdk_search_paths:
@@ -3741,6 +4032,7 @@ def run_init(
     default_sdk: Optional[str] = None,
     jobs: Optional[int] = None,
     theme: Optional[str] = None,
+    example_detail_lines: Optional[int] = None,
     show_only: bool = False,
 ) -> int:
     cur_cfg = load_config()
@@ -3780,12 +4072,18 @@ def run_init(
         chosen_default = normalize_user_path(default_sdk) if default_sdk else None
         chosen_jobs = jobs if jobs is not None else cur_cfg.default_jobs
         chosen_theme = theme if theme in VALID_THEMES else cur_cfg.theme
+        chosen_detail_lines = (
+            example_detail_lines
+            if example_detail_lines is not None
+            else cur_cfg.example_detail_lines
+        )
         temp_cfg = AppConfig(
             sdk_search_paths=valid_paths,
             default_sdk=chosen_default,
             default_jobs=max(1, chosen_jobs),
             theme=chosen_theme,
             colors=dict(cur_cfg.colors),
+            example_detail_lines=chosen_detail_lines,
             from_file=True,
         )
         sdks = discover_sdks(temp_cfg)
@@ -3857,6 +4155,11 @@ def run_init(
         default_jobs=jobs if jobs is not None else cur_cfg.default_jobs,
         theme=theme if theme in VALID_THEMES else cur_cfg.theme,
         colors=dict(cur_cfg.colors),
+        example_detail_lines=(
+            example_detail_lines
+            if example_detail_lines is not None
+            else cur_cfg.example_detail_lines
+        ),
         from_file=True,
     )
     sdks = discover_sdks(temp_cfg)
@@ -3900,6 +4203,22 @@ def run_init(
                 temp_cfg.default_jobs = int(j_in)
                 break
             print("[错误] 请输入 >= 1 的整数。")
+
+    if example_detail_lines is None:
+        while True:
+            try:
+                d_in = input(
+                    f"\n选择 Example 时底部预留简介行数 "
+                    f"[{MIN_EXAMPLE_DETAIL_LINES}-{MAX_EXAMPLE_DETAIL_LINES}, 默认 {temp_cfg.example_detail_lines}] > "
+                ).strip()
+            except EOFError:
+                d_in = ""
+            if not d_in:
+                break
+            if d_in.isdigit() and MIN_EXAMPLE_DETAIL_LINES <= int(d_in) <= MAX_EXAMPLE_DETAIL_LINES:
+                temp_cfg.example_detail_lines = int(d_in)
+                break
+            print(f"[错误] 请输入 {MIN_EXAMPLE_DETAIL_LINES} 到 {MAX_EXAMPLE_DETAIL_LINES} 之间的整数。")
 
     if theme is None:
         if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
@@ -3983,7 +4302,15 @@ def run_wizard(
 
     eff_jobs = initial_jobs if initial_jobs is not None else cfg.default_jobs
     eff_theme = theme if theme in VALID_THEMES else cfg.theme
-    plan = curses.wrapper(run_tui_wizard, sdks, force_refresh, eff_jobs, eff_theme, cfg.colors)
+    plan = curses.wrapper(
+        run_tui_wizard,
+        sdks,
+        force_refresh,
+        eff_jobs,
+        eff_theme,
+        cfg.colors,
+        cfg.example_detail_lines,
+    )
     if plan is None:
         print("已退出 mcx-cli。")
         return 0
@@ -4118,6 +4445,15 @@ def main() -> int:
         default=None,
         help=f"设置写入配置的默认 TUI 配色主题 (可选: {', '.join(VALID_THEMES)})",
     )
+    init_parser.add_argument(
+        "--example-detail-lines",
+        type=int,
+        default=None,
+        help=(
+            f"设置选择 Example 时底部预留的简介行数 "
+            f"({MIN_EXAMPLE_DETAIL_LINES}~{MAX_EXAMPLE_DETAIL_LINES}, 默认: {DEFAULT_EXAMPLE_DETAIL_LINES})"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -4126,11 +4462,20 @@ def main() -> int:
         if init_jobs is not None and init_jobs < 1:
             print(f"[错误] 无效的并行线程数: {init_jobs} (必须 >= 1)")
             return 1
+        if args.example_detail_lines is not None and not (
+            MIN_EXAMPLE_DETAIL_LINES <= args.example_detail_lines <= MAX_EXAMPLE_DETAIL_LINES
+        ):
+            print(
+                f"[错误] 无效的 example 简介行数: {args.example_detail_lines} "
+                f"(必须在 {MIN_EXAMPLE_DETAIL_LINES}~{MAX_EXAMPLE_DETAIL_LINES} 之间)"
+            )
+            return 1
         return run_init(
             sdk_dirs=args.sdk_dirs,
             default_sdk=args.default_sdk,
             jobs=init_jobs,
             theme=args.theme,
+            example_detail_lines=args.example_detail_lines,
             show_only=args.show,
         )
 
