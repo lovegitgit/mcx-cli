@@ -6,11 +6,12 @@ set -euo pipefail
 #
 # Installs and configures:
 #   1. System build dependencies (apt)
-#   2. Python >= 3.10 (prefers pyenv global) + west + PyYAML + cmake + SDK reqs
-#   3. Ninja 1.12.1 -> <prefix>/bin (default: /usr/local/bin)
-#   4. Arm GNU Toolchain 14.2.Rel1 -> <toolchain-dir> (default: ~/opt)
-#   5. libyaml 0.2.5 + Ruby 3.2.6 + required gems -> <prefix> (built in /tmp)
-#   6. ~/.bashrc environment exports & mcx-cli symlink in <prefix>/bin
+#   2. Python >= 3.10 (prefers pyenv global) + west + PyYAML + SDK reqs
+#   3. CMake 3.31.12 -> <prefix> (prebuilt GitHub release or source build)
+#   4. Ninja 1.12.1 -> <prefix>/bin (default: /usr/local/bin)
+#   5. Arm GNU Toolchain 14.2.Rel1 -> <toolchain-dir> (default: ~/opt)
+#   6. libyaml 0.2.5 + Ruby 3.2.6 + required gems -> <prefix> (built in /tmp)
+#   7. ~/.bashrc environment exports & mcx-cli symlink in <prefix>/bin
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,11 +19,14 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # Versions
 ARMGCC_VERSION="14.2.rel1"
+CMAKE_VERSION="3.31.12"
 NINJA_VERSION="1.12.1"
 LIBYAML_VERSION="0.2.5"
 RUBY_VERSION="3.2.6"
 DEFAULT_PYTHON_VERSION="3.11.4"
 MIN_PYTHON_VERSION="3.10.0"
+MIN_CMAKE_VERSION="3.27.0"
+MAX_CMAKE_VERSION="4.0.0"
 MIN_NINJA_VERSION="1.12.0"
 MIN_RUBY_VERSION="3.1.2"
 
@@ -32,6 +36,7 @@ TOOLCHAIN_DIR="$HOME/opt"
 BUILD_TMP_DIR="/tmp/mcx_cli_setup_build"
 TARGET_PY_VER=""
 SDK_DIR=""
+CMAKE_FROM_SOURCE=0
 SKIP_APT=0
 KEEP_TMP=0
 DRY_RUN=0
@@ -58,6 +63,7 @@ Options:
   --sdk-dir <path>            Path to MCUXpresso SDK (auto-detected from ~/.mcx-cli/config.json if omitted)
   --prefix <dir>              Install prefix for built binaries/libs (default: ${INSTALL_PREFIX})
   --toolchain-dir <dir>       Install directory for Arm GNU Toolchain (default: ${TOOLCHAIN_DIR})
+  --cmake-from-source         Build CMake from GitHub source tarball instead of prebuilt binary
   --skip-apt                  Skip apt package checks and installation
   --keep-tmp                  Keep temporary build directory (${BUILD_TMP_DIR}) after completion
   --dry-run                   Print planned actions without modifying the system
@@ -90,6 +96,10 @@ parse_args() {
                 [[ $# -ge 2 ]] || { log_error "--toolchain-dir requires a value"; exit 1; }
                 TOOLCHAIN_DIR="$2"
                 shift 2
+                ;;
+            --cmake-from-source)
+                CMAKE_FROM_SOURCE=1
+                shift
                 ;;
             --skip-apt)
                 SKIP_APT=1
@@ -167,7 +177,7 @@ ensure_build_tmp() {
 }
 
 step_1_system_deps() {
-    log_info "Step 1/9: Checking system base packages and build dependencies..."
+    log_info "Step 1/10: Checking system base packages and build dependencies..."
     if [[ "$SKIP_APT" -eq 1 ]]; then
         log_info "Skipping apt checks (--skip-apt)."
         return 0
@@ -215,7 +225,7 @@ step_1_system_deps() {
 }
 
 step_2_python_pyenv() {
-    log_info "Step 2/9: Configuring Python >= ${MIN_PYTHON_VERSION} (pyenv preferred)..."
+    log_info "Step 2/10: Configuring Python >= ${MIN_PYTHON_VERSION} (pyenv preferred)..."
 
     if command -v pyenv >/dev/null 2>&1; then
         PYENV_BIN="$(command -v pyenv)"
@@ -314,7 +324,7 @@ except Exception:
 }
 
 step_3_python_packages() {
-    log_info "Step 3/9: Installing Python packages (pip, west, PyYAML, cmake, SDK requirements)..."
+    log_info "Step 3/10: Installing Python packages (pip, west, PyYAML, SDK requirements)..."
     resolve_sdk_dir
 
     local req_file=""
@@ -335,7 +345,7 @@ step_3_python_packages() {
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install --upgrade pip"
-        log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install west PyYAML \"cmake>=3.28\""
+        log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install west PyYAML"
         if [[ -n "$req_file" ]]; then
             log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install -r ${req_file}"
         fi
@@ -343,7 +353,7 @@ step_3_python_packages() {
     fi
 
     "$PYTHON_BIN" -m pip install --upgrade pip
-    "$PYTHON_BIN" -m pip install west PyYAML "cmake>=3.28"
+    "$PYTHON_BIN" -m pip install west PyYAML
 
     if [[ -n "$req_file" ]]; then
         log_info "Installing SDK Python requirements from ${req_file}..."
@@ -361,11 +371,92 @@ step_3_python_packages() {
     if [[ "$USE_PYENV" -eq 1 ]]; then
         "$PYENV_BIN" rehash
     fi
-    log_ok "Python packages ready (west=$("$PYTHON_BIN" -m west --version 2>&1), cmake=$(cmake --version 2>&1 | head -n 1))."
+    log_ok "Python packages ready (west=$("$PYTHON_BIN" -m west --version 2>&1))."
 }
 
-step_4_ninja() {
-    log_info "Step 4/9: Checking Ninja >= ${MIN_NINJA_VERSION} (target: ${PREFIX_BIN}/ninja)..."
+step_4_cmake() {
+    log_info "Step 4/10: Checking CMake >= ${MIN_CMAKE_VERSION} and < ${MAX_CMAKE_VERSION} (target: ${PREFIX_BIN}/cmake)..."
+
+    local current_cmake=""
+    if [[ -x "${PREFIX_BIN}/cmake" ]]; then
+        current_cmake="${PREFIX_BIN}/cmake"
+    elif command -v cmake >/dev/null 2>&1; then
+        current_cmake="$(command -v cmake)"
+    fi
+
+    if [[ -n "$current_cmake" ]]; then
+        local cmake_ver
+        cmake_ver="$("$current_cmake" --version 2>/dev/null | awk 'NR==1 {print $3}' || echo "0.0.0")"
+        if version_ge "$cmake_ver" "$MIN_CMAKE_VERSION" && ! version_ge "$cmake_ver" "$MAX_CMAKE_VERSION"; then
+            log_ok "CMake ${cmake_ver} already satisfies >= ${MIN_CMAKE_VERSION} and < ${MAX_CMAKE_VERSION} (${current_cmake})."
+            return 0
+        fi
+        log_info "Found CMake ${cmake_ver} at ${current_cmake} (expected >= ${MIN_CMAKE_VERSION} and < ${MAX_CMAKE_VERSION}); installing CMake ${CMAKE_VERSION}..."
+    fi
+
+    local cmake_arch=""
+    case "$(uname -m)" in
+        x86_64)        cmake_arch="linux-x86_64" ;;
+        aarch64|arm64) cmake_arch="linux-aarch64" ;;
+        *)             cmake_arch="" ;;
+    esac
+
+    local prebuilt_tar="cmake-${CMAKE_VERSION}-${cmake_arch}.tar.gz"
+    local prebuilt_url="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/${prebuilt_tar}"
+    local source_tar="cmake-${CMAKE_VERSION}.tar.gz"
+    local source_url="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/${source_tar}"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        if [[ "$CMAKE_FROM_SOURCE" -eq 0 && -n "$cmake_arch" ]]; then
+            log_info "[DRY-RUN] Download ${prebuilt_url} -> ${BUILD_TMP_DIR}/cmake && extract to ${INSTALL_PREFIX} (fallback to source build if prebuilt fails)"
+        else
+            log_info "[DRY-RUN] Download ${source_url} -> ${BUILD_TMP_DIR}/cmake && ./bootstrap --prefix=${INSTALL_PREFIX} --parallel=\$(nproc) && make -j\$(nproc) && make install"
+        fi
+        return 0
+    fi
+
+    ensure_build_tmp
+    mkdir -p "${BUILD_TMP_DIR}/cmake"
+    run_privileged "$INSTALL_PREFIX" mkdir -p "$INSTALL_PREFIX"
+
+    local installed_prebuilt=0
+    if [[ "$CMAKE_FROM_SOURCE" -eq 0 && -n "$cmake_arch" ]]; then
+        log_info "Downloading prebuilt CMake ${CMAKE_VERSION} (${cmake_arch}) from GitHub..."
+        if (
+            cd "${BUILD_TMP_DIR}/cmake" \
+            && wget -q --show-progress "$prebuilt_url" -O "$prebuilt_tar" \
+            && run_privileged "$INSTALL_PREFIX" tar -xzf "$prebuilt_tar" --strip-components=1 -C "$INSTALL_PREFIX"
+        ); then
+            installed_prebuilt=1
+        else
+            log_warn "Prebuilt CMake download/extract failed; falling back to source build..."
+        fi
+    fi
+
+    if [[ "$installed_prebuilt" -eq 0 ]]; then
+        log_info "Building CMake ${CMAKE_VERSION} from source in ${BUILD_TMP_DIR}/cmake..."
+        (
+            cd "${BUILD_TMP_DIR}/cmake" \
+            && wget -q --show-progress "$source_url" -O "$source_tar" \
+            && tar -xf "$source_tar" \
+            && cd "cmake-${CMAKE_VERSION}" \
+            && ./bootstrap --prefix="$INSTALL_PREFIX" --parallel="$(nproc)" \
+            && make -j"$(nproc)" \
+            && run_privileged "$INSTALL_PREFIX" make install
+        )
+    fi
+
+    log_ok "Installed CMake $("${PREFIX_BIN}/cmake" --version | head -n 1) to ${PREFIX_BIN}/cmake."
+
+    local resolved_cmake=""
+    resolved_cmake="$(command -v cmake 2>/dev/null || true)"
+    if [[ -n "$resolved_cmake" && "$resolved_cmake" != "${PREFIX_BIN}/cmake" ]]; then
+        log_warn "Another cmake at ${resolved_cmake} shadows ${PREFIX_BIN}/cmake (if installed via pip, consider: ${PYTHON_BIN} -m pip uninstall -y cmake)."
+    fi
+}
+
+step_5_ninja() {
+    log_info "Step 5/10: Checking Ninja >= ${MIN_NINJA_VERSION} (target: ${PREFIX_BIN}/ninja)..."
 
     local current_ninja=""
     if [[ -x "${PREFIX_BIN}/ninja" ]]; then
@@ -402,8 +493,8 @@ step_4_ninja() {
     log_ok "Installed Ninja $("${PREFIX_BIN}/ninja" --version) to ${PREFIX_BIN}/ninja."
 }
 
-step_5_armgcc() {
-    log_info "Step 5/9: Checking Arm GNU Toolchain ${ARMGCC_VERSION} (target: ${ARMGCC_DIR})..."
+step_6_armgcc() {
+    log_info "Step 6/10: Checking Arm GNU Toolchain ${ARMGCC_VERSION} (target: ${ARMGCC_DIR})..."
 
     if [[ -x "${ARMGCC_DIR}/bin/arm-none-eabi-gcc" ]]; then
         log_ok "Arm GNU Toolchain already installed: $("${ARMGCC_DIR}/bin/arm-none-eabi-gcc" --version | head -n 1)"
@@ -429,8 +520,8 @@ step_5_armgcc() {
     log_ok "Installed: $("${ARMGCC_DIR}/bin/arm-none-eabi-gcc" --version | head -n 1)"
 }
 
-step_6_ruby_and_gems() {
-    log_info "Step 6/9: Checking Ruby >= ${MIN_RUBY_VERSION} and required gems (prefix: ${INSTALL_PREFIX})..."
+step_7_ruby_and_gems() {
+    log_info "Step 7/10: Checking Ruby >= ${MIN_RUBY_VERSION} and required gems (prefix: ${INSTALL_PREFIX})..."
 
     local ruby_bin=""
     if [[ -x "${PREFIX_BIN}/ruby" ]]; then
@@ -527,8 +618,8 @@ step_6_ruby_and_gems() {
     fi
 }
 
-step_7_bashrc() {
-    log_info "Step 7/9: Checking ~/.bashrc environment exports..."
+step_8_bashrc() {
+    log_info "Step 8/10: Checking ~/.bashrc environment exports..."
     local bashrc="$HOME/.bashrc"
 
     if [[ -f "$bashrc" ]] && grep -q 'ARMGCC_DIR=' "$bashrc"; then
@@ -551,8 +642,8 @@ step_7_bashrc() {
     log_ok "Appended ARMGCC_DIR and PATH exports to ${bashrc}."
 }
 
-step_8_deploy_mcx_cli() {
-    log_info "Step 8/9: Installing mcx-cli package via pip from ${REPO_ROOT}..."
+step_9_deploy_mcx_cli() {
+    log_info "Step 9/10: Installing mcx-cli package via pip from ${REPO_ROOT}..."
     if [[ ! -f "${REPO_ROOT}/pyproject.toml" ]]; then
         log_error "pyproject.toml not found at ${REPO_ROOT}"
         exit 1
@@ -570,8 +661,8 @@ step_8_deploy_mcx_cli() {
     log_ok "Installed mcx-cli via pip."
 }
 
-step_9_verify() {
-    log_info "Step 9/9: Running environment verification..."
+step_10_verify() {
+    log_info "Step 10/10: Running environment verification..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_info "[DRY-RUN] Would verify python3, west, cmake, ninja, arm-none-eabi-gcc, ruby, gems, and mcx-cli --check."
         return 0
@@ -599,12 +690,13 @@ main() {
     step_1_system_deps
     step_2_python_pyenv
     step_3_python_packages
-    step_4_ninja
-    step_5_armgcc
-    step_6_ruby_and_gems
-    step_7_bashrc
-    step_8_deploy_mcx_cli
-    step_9_verify
+    step_4_cmake
+    step_5_ninja
+    step_6_armgcc
+    step_7_ruby_and_gems
+    step_8_bashrc
+    step_9_deploy_mcx_cli
+    step_10_verify
 }
 
 main "$@"
