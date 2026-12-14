@@ -92,6 +92,7 @@ mcx-cli init --theme auto
 {
   "theme": "dark",
   "example_detail_lines": 3,
+  "jlink_path": "/mnt/c/Program Files/SEGGER/JLink/JLink.exe",
   "colors": {
     "selected_fg": "white",
     "selected_bg": "blue",
@@ -129,6 +130,8 @@ mcx-cli init --theme auto
 ./help.sh                # 查看工程信息与 Windows 端 JLink / blhost 烧录命令
 ./help.sh --size         # 查看 Flash / RAM 占用汇总及各段大小
 ./help.sh --bin          # 将当前 ELF 转换为 BIN 文件
+./help.sh --jlink        # 一键生成 flash.jlink 烧录脚本并提示调用指令
+./help.sh --flash        # 生成 flash.jlink 并直接调用 J-Link 烧录 (WSL2 自动跨系统调用 Windows JLink.exe)
 ```
 
 ### Windows
@@ -141,6 +144,8 @@ clean.bat                # 清理构建产物
 help.bat                 # 查看工程信息与 JLink / blhost 烧录命令
 help.bat --size          # 查看 Flash / RAM 占用汇总及各段大小
 help.bat --bin           # 将当前 ELF 转换为 BIN 文件
+help.bat --jlink         # 一键生成 flash.jlink 烧录脚本并提示调用指令
+help.bat --flash         # 生成 flash.jlink 并直接调用 JLink.exe 烧录
 ```
 
 > **Windows 环境变量提示**：直接运行 `help.bat --size` / `help.bat --bin` 时，若工具链命令不在当前 `PATH` 中，脚本会自动探测并临时注入 `%ARMGCC_DIR%\bin`；若需在终端直接手动调用 `arm-none-eabi-objcopy` / `arm-none-eabi-size`，请将 `%ARMGCC_DIR%\bin` 加入 Windows `PATH`（或按导出结束提示设置临时环境变量，详见 [ENV_SETUP.md](ENV_SETUP.md)）。

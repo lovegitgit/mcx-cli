@@ -165,6 +165,7 @@ class AppConfig:
     theme: str = DEFAULT_THEME
     colors: Dict[str, str] = field(default_factory=dict)
     example_detail_lines: int = DEFAULT_EXAMPLE_DETAIL_LINES
+    jlink_path: Optional[Path] = None
     from_file: bool = False
 
 
@@ -530,6 +531,9 @@ def load_config() -> AppConfig:
         raw_def = data.get("default_sdk")
         default_sdk = normalize_user_path(raw_def) if isinstance(raw_def, str) and raw_def.strip() else None
 
+        raw_jlink = data.get("jlink_path")
+        jlink_path = normalize_user_path(raw_jlink) if isinstance(raw_jlink, str) and raw_jlink.strip() else None
+
         raw_jobs = data.get("default_jobs", DEFAULT_JOBS)
         default_jobs = int(raw_jobs) if isinstance(raw_jobs, (int, str)) and int(raw_jobs) >= 1 else DEFAULT_JOBS
 
@@ -564,6 +568,7 @@ def load_config() -> AppConfig:
             theme=theme,
             colors=parsed_colors,
             example_detail_lines=example_detail_lines,
+            jlink_path=jlink_path,
             from_file=True,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -589,6 +594,7 @@ def save_config(cfg: AppConfig) -> Path:
             MAX_EXAMPLE_DETAIL_LINES,
             max(MIN_EXAMPLE_DETAIL_LINES, int(cfg.example_detail_lines)),
         ),
+        "jlink_path": str(cfg.jlink_path) if cfg.jlink_path else None,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     if cfg.colors:
@@ -2678,6 +2684,44 @@ def wsl_to_win_path(path: Path, slash: str = "/") -> str:
     return s.replace("/", slash)
 
 
+def is_wsl() -> bool:
+    """Return True if running inside WSL2/WSL1 on Windows."""
+    if IS_WINDOWS:
+        return False
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+        return ("microsoft" in proc_ver.lower()) or ("wsl" in proc_ver.lower())
+    except OSError:
+        return False
+
+
+def _resolve_jlink_cmd_spec(
+    jlink_path: Optional[Path],
+    for_windows: bool,
+) -> Tuple[str, str]:
+    """
+    Resolve J-Link command display string and configured executable path.
+    Priority for display command:
+      1) System PATH has JLink.exe / JLinkExe -> simplified command
+      2) Else if jlink_path is configured     -> quoted full path
+      3) Else                                 -> simplified command
+    Returns (display_cmd, config_exec_path).
+    """
+    short_cmd = "JLink.exe" if for_windows else "JLinkExe"
+    config_exec = ""
+    if jlink_path is not None:
+        resolved = (jlink_path / short_cmd) if jlink_path.is_dir() else jlink_path
+        config_exec = wsl_to_win_path(resolved, "\\") if (for_windows and IS_WINDOWS) else str(resolved)
+
+    if shutil.which(short_cmd) is not None:
+        return short_cmd, config_exec
+    if config_exec:
+        return f'"{config_exec}"', config_exec
+    return short_cmd, config_exec
+
+
 def normalize_sdk_version_for_vscode(version: str) -> str:
     m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", version.strip())
     if m:
@@ -3021,6 +3065,7 @@ def write_help_sh(
     ex: ExampleInfo,
     export_type: str,
     jobs: int = DEFAULT_JOBS,
+    jlink_path: Optional[Path] = None,
 ) -> None:
     is_nbu = (ex.core_id == "cm33_core1") or ("nbu" in ex.name.lower())
     is_w72_kw47 = any(k in board.lower() for k in ("mcxw72", "kw47"))
@@ -3028,6 +3073,12 @@ def write_help_sh(
     art = detect_artifact_names(out_dir, ex, export_type)
     win_out_dir = wsl_to_win_path(out_dir, "\\")
     default_jobs = max(1, jobs)
+    wsl_env = is_wsl()
+    jlink_disp_cmd, config_jlink_posix = _resolve_jlink_cmd_spec(jlink_path, for_windows=wsl_env)
+    config_jlink_escaped = config_jlink_posix.replace('"', '\\"')
+    jlink_script_arg = (
+        wsl_to_win_path(out_dir / "flash.jlink", "\\") if wsl_env else str(out_dir / "flash.jlink")
+    )
 
     if export_type == "standalone":
         build_cmds = f"""  ./build_debug.sh                 # 当前目录 CMake + Ninja (-j{default_jobs}) 编译 (产物在工程根目录)
@@ -3072,13 +3123,9 @@ def write_help_sh(
      # blhost.exe -p COMx receive-sb-file "{art['win_art_dir']}\\nbu_signed.sb3"
 
   方式 B — Windows JLink.exe SWD 命令行 (OEM Open 态支持免认证调试 NBU，先擦除 0x48800000-0x4887FFFF):
-     JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1
-     J-Link> h
-     J-Link> erase 0x48800000 0x4887FFFF
-     J-Link> loadbin "{art['win_bin']}" 0x48800000
-     J-Link> r
-     J-Link> g
-     J-Link> q"""
+     # 一键生成 flash.jlink 或直接烧录: ./help.sh --jlink  |  ./help.sh --flash
+     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
+     # 或交互模式依次输入: h -> erase 0x48800000 0x4887FFFF -> loadbin "{art['win_bin']}" 0x48800000 -> r -> g -> q"""
     else:
         west_flash_block = ""
         if export_type != "standalone":
@@ -3087,16 +3134,12 @@ def write_help_sh(
   方式 C — WSL2 west flash (调试器接入 WSL2 后可用):
      cd "{sdk.mcuxsdk_dir}" && west flash -d "{out_dir}/build_debug\""""
 
-        flash_section = f"""[5] Windows 端擦除与烧录指令 (目标设备: {device_id}):
-  方式 A — Windows JLink.exe SWD 命令行 (烧录前先擦除主 Flash):
-     JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1
-     J-Link> h
-     J-Link> erase                      # 整片擦除；如需按区擦除: erase 0x0 0x001FFFFF
-     J-Link> loadfile "{art['win_elf']}"
-     # (或先执行 ./help.sh --bin 生成 .bin 后烧录: loadbin "{art['win_bin']}" 0x0)
-     J-Link> r
-     J-Link> g
-     J-Link> q
+        flash_section = f"""[5] {"WSL2 -> Windows JLink.exe" if wsl_env else "Linux JLinkExe"} 擦除与烧录指令 (目标设备: {device_id}):
+  方式 A — J-Link SWD 命令行 (一键生成脚本: ./help.sh --jlink | 一键烧录: ./help.sh --flash):
+     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
+     # 或交互模式依次输入:
+     # J-Link> h -> erase -> loadfile "{art['win_elf'] if wsl_env else art['linux_elf']}" -> r -> g -> q
+     # (或先执行 ./help.sh --bin 生成 .bin 后烧录: loadbin "{art['win_bin'] if wsl_env else art['linux_bin']}" 0x0)
 
   方式 B — Windows blhost.exe (ROM ISP 模式；需先生成 .bin，按住 ISP 按键上电后擦除 Main Flash 并写入):
      blhost.exe -p COMx get-property 1
@@ -3124,6 +3167,14 @@ fi
 
 DEFAULT_ELF="{art['linux_elf']}"
 DEFAULT_BIN="{art['linux_bin']}"
+JLINK_DEVICE="{device_id}"
+JLINK_IS_NBU={"1" if (is_nbu and is_w72_kw47) else "0"}
+CONFIG_JLINK_PATH="{config_jlink_escaped}"
+
+is_wsl() {{
+  [ -n "${{WSL_DISTRO_NAME:-}}" ] && return 0
+  grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null
+}}
 
 find_elf() {{
   if [ -f "$DEFAULT_ELF" ]; then
@@ -3138,6 +3189,96 @@ find_elf() {{
   fi
   echo "[错误] 未找到 ELF 文件，请先执行 ./build_debug.sh 编译！" >&2
   return 1
+}}
+
+ensure_bin() {{
+  local elf_file="$1"
+  local out_bin="${{elf_file%.elf}}.bin"
+  if [ "$elf_file" = "$DEFAULT_ELF" ]; then
+    out_bin="$DEFAULT_BIN"
+  fi
+  if [ ! -f "$out_bin" ] || [ "$elf_file" -nt "$out_bin" ]; then
+    arm-none-eabi-objcopy -O binary "$elf_file" "$out_bin"
+    echo ">>> 已生成 BIN: $out_bin ($(ls -lh "$out_bin" | awk '{{print $5}}'))" >&2
+  fi
+  echo "$out_bin"
+}}
+
+resolve_jlink() {{
+  local short_cmd="JLinkExe"
+  if is_wsl; then
+    short_cmd="JLink.exe"
+  fi
+  JLINK_SHORT="$short_cmd"
+  JLINK_BIN=""
+  JLINK_SHOW="$short_cmd"
+
+  if [ -n "${{JLINK_EXE:-}}" ]; then
+    local env_cand="$JLINK_EXE"
+    if [ -d "$env_cand" ]; then
+      env_cand="${{env_cand%/}}/$short_cmd"
+    fi
+    JLINK_BIN="$env_cand"
+    JLINK_SHOW="\\"$env_cand\\""
+    return 0
+  fi
+
+  if command -v "$short_cmd" >/dev/null 2>&1; then
+    JLINK_BIN="$(command -v "$short_cmd")"
+    JLINK_SHOW="$short_cmd"
+    return 0
+  fi
+
+  if [ -n "$CONFIG_JLINK_PATH" ]; then
+    local cfg_cand="$CONFIG_JLINK_PATH"
+    if [ -d "$cfg_cand" ]; then
+      cfg_cand="${{cfg_cand%/}}/$short_cmd"
+    fi
+    JLINK_BIN="$cfg_cand"
+    JLINK_SHOW="\\"$cfg_cand\\""
+    return 0
+  fi
+}}
+
+generate_jlink_script() {{
+  local elf_file fw_file fw_arg
+  elf_file="$(find_elf)"
+  if [ "$JLINK_IS_NBU" = "1" ]; then
+    fw_file="$(ensure_bin "$elf_file")"
+  else
+    fw_file="$elf_file"
+  fi
+
+  JLINK_SCRIPT="$SCRIPT_DIR/flash.jlink"
+  if is_wsl && command -v wslpath >/dev/null 2>&1; then
+    fw_arg="$(wslpath -w "$fw_file")"
+    JLINK_CMD_FILE_ARG="$(wslpath -w "$JLINK_SCRIPT")"
+  else
+    fw_arg="$fw_file"
+    JLINK_CMD_FILE_ARG="$JLINK_SCRIPT"
+  fi
+
+  if [ "$JLINK_IS_NBU" = "1" ]; then
+    cat > "$JLINK_SCRIPT" <<JEOF
+r
+h
+erase 0x48800000 0x4887FFFF
+loadbin "$fw_arg" 0x48800000
+r
+g
+q
+JEOF
+  else
+    cat > "$JLINK_SCRIPT" <<JEOF
+r
+h
+erase
+loadfile "$fw_arg"
+r
+g
+q
+JEOF
+  fi
 }}
 
 case "${{1:-}}" in
@@ -3160,6 +3301,50 @@ case "${{1:-}}" in
     echo ">>> 已生成 BIN: $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{{print $5}}'))"
     exit 0
     ;;
+  --jlink|-j)
+    resolve_jlink
+    generate_jlink_script
+    echo ">>> 已生成 J-Link 烧录脚本: $JLINK_SCRIPT"
+    if is_wsl; then
+      echo ">>> 运行环境: WSL2 (跨系统调用 Windows $JLINK_SHORT)"
+    else
+      echo ">>> 运行环境: Linux ($JLINK_SHORT)"
+    fi
+    echo "--- 脚本内容 ($JLINK_SCRIPT) ---"
+    cat "$JLINK_SCRIPT"
+    echo "--- 调用指令 ---"
+    echo "$JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\""
+    echo ""
+    echo "提示: 可直接运行 ./help.sh --flash 一键执行烧录。"
+    exit 0
+    ;;
+  --flash|-f)
+    resolve_jlink
+    generate_jlink_script
+    if [ -z "$JLINK_BIN" ] && is_wsl; then
+      for cand in "/mnt/c/Program Files/SEGGER"/JLink*/JLink.exe "/mnt/c/Program Files (x86)/SEGGER"/JLink*/JLink.exe; do
+        if [ -x "$cand" ] || [ -f "$cand" ]; then
+          JLINK_BIN="$cand"
+          break
+        fi
+      done
+    fi
+    if [ -z "$JLINK_BIN" ]; then
+      echo "[错误] 未找到可用的 $JLINK_SHORT。" >&2
+      echo "  可通过以下任一方式配置后重试:" >&2
+      echo "    1) mcx-cli init --jlink-path \\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\"" >&2
+      echo "    2) JLINK_EXE=\\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\" ./help.sh --flash" >&2
+      echo "    3) 手动运行: $JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\"" >&2
+      exit 1
+    fi
+    if [ ! -e "$JLINK_BIN" ] && ! command -v "$JLINK_BIN" >/dev/null 2>&1; then
+      echo "[错误] 配置的 J-Link 路径不存在: $JLINK_BIN" >&2
+      exit 1
+    fi
+    echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE ..."
+    "$JLINK_BIN" -device "$JLINK_DEVICE" -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "$JLINK_CMD_FILE_ARG"
+    exit 0
+    ;;
 esac
 
 cat << 'EOF'
@@ -3170,6 +3355,8 @@ cat << 'EOF'
     ./help.sh            # 显示本说明
     ./help.sh --size     # 直接查看当前编译产物 Flash / RAM 占用
     ./help.sh --bin      # 直接将当前 ELF 转换为 BIN 文件
+    ./help.sh --jlink    # 一键生成 flash.jlink 烧录脚本并提示调用指令
+    ./help.sh --flash    # 生成 flash.jlink 并直接调用 J-Link 烧录 (WSL2 自动调 Windows JLink.exe)
 
 [1] 工程与产物信息:
   SDK        : {sdk.name} ({sdk.version})
@@ -3219,6 +3406,7 @@ def write_help_bat(
     ex: ExampleInfo,
     export_type: str,
     jobs: int = DEFAULT_JOBS,
+    jlink_path: Optional[Path] = None,
 ) -> None:
     """Generate Windows-native help.bat containing only Windows paths and ARMGCC_DIR setup guidance."""
     assert sdk.mcuxsdk_dir is not None
@@ -3231,6 +3419,9 @@ def write_help_bat(
     win_out_dir = wsl_to_win_path(out_dir, "\\")
     win_hex = f"{art['win_art_dir']}\\{art['elf_name'][:-4]}.hex"
     default_jobs = max(1, jobs)
+    jlink_disp_cmd, config_jlink_win = _resolve_jlink_cmd_spec(jlink_path, for_windows=True)
+    config_jlink_win = config_jlink_win.replace('"', "")
+    win_jlink_script = f"{win_out_dir}\\flash.jlink"
 
     detected_tc = detect_armgcc_dir()
     example_tc_win = (
@@ -3285,13 +3476,9 @@ def write_help_bat(
      # blhost.exe -p COMx receive-sb-file "{art['win_art_dir']}\\nbu_signed.sb3"
 
   方式 B — Windows JLink.exe SWD 命令行 (OEM Open 态支持免认证调试 NBU，先擦除 0x48800000-0x4887FFFF):
-     JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1
-     J-Link> h
-     J-Link> erase 0x48800000 0x4887FFFF
-     J-Link> loadbin "{art['win_bin']}" 0x48800000
-     J-Link> r
-     J-Link> g
-     J-Link> q"""
+     # 一键生成 flash.jlink 或直接烧录: help.bat --jlink  |  help.bat --flash
+     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
+     # 或交互模式依次输入: h -> erase 0x48800000 0x4887FFFF -> loadbin "{art['win_bin']}" 0x48800000 -> r -> g -> q"""
     else:
         west_flash_block = ""
         if export_type != "standalone":
@@ -3301,15 +3488,11 @@ def write_help_bat(
      cd /d "{win_mcuxsdk_dir}" && python -m west flash -d "{win_out_dir}\\build_debug\""""
 
         flash_section = f"""[5] Windows 端擦除与烧录指令 (目标设备: {device_id}):
-  方式 A — Windows JLink.exe SWD 命令行 (烧录前先擦除主 Flash):
-     JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1
-     J-Link> h
-     J-Link> erase                      # 整片擦除；如需按区擦除: erase 0x0 0x001FFFFF
-     J-Link> loadfile "{art['win_elf']}"
+  方式 A — Windows JLink.exe SWD 命令行 (一键生成脚本: help.bat --jlink | 一键烧录: help.bat --flash):
+     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
+     # 或交互模式依次输入:
+     # J-Link> h -> erase -> loadfile "{art['win_elf']}" -> r -> g -> q
      # (或先执行 help.bat --bin 生成 .bin 后烧录: loadbin "{art['win_bin']}" 0x0)
-     J-Link> r
-     J-Link> g
-     J-Link> q
 
   方式 B — Windows blhost.exe (ROM ISP 模式；需先生成 .bin，按住 ISP 按键上电后擦除 Main Flash 并写入):
      blhost.exe -p COMx get-property 1
@@ -3331,6 +3514,8 @@ def write_help_bat(
     help.bat            # 显示本说明
     help.bat --size     # 直接查看当前编译产物 Flash / RAM 占用
     help.bat --bin      # 直接将当前 ELF 转换为 BIN 文件
+    help.bat --jlink    # 一键生成 flash.jlink 烧录脚本并提示调用指令
+    help.bat --flash    # 生成 flash.jlink 并直接调用 JLink.exe 烧录
 
 [1] 工程与产物信息:
   SDK        : {sdk.name} ({sdk.version})
@@ -3394,11 +3579,18 @@ def write_help_bat(
         'if not "%ARMGCC_DIR%"=="" set "PATH=%ARMGCC_DIR%\\bin;%PATH%"\n\n'
         ":armgcc_ready\n"
         f'set "DEFAULT_ELF={art["win_elf"]}"\n'
-        f'set "DEFAULT_BIN={art["win_bin"]}"\n\n'
+        f'set "DEFAULT_BIN={art["win_bin"]}"\n'
+        f'set "JLINK_DEVICE={device_id}"\n'
+        f'set "JLINK_IS_NBU={1 if (is_nbu and is_w72_kw47) else 0}"\n'
+        f'set "CONFIG_JLINK_PATH={config_jlink_win}"\n\n'
         'if /i "%~1"=="--size" goto :do_size\n'
         'if /i "%~1"=="-s" goto :do_size\n'
         'if /i "%~1"=="--bin" goto :do_bin\n'
         'if /i "%~1"=="-b" goto :do_bin\n'
+        'if /i "%~1"=="--jlink" goto :do_jlink\n'
+        'if /i "%~1"=="-j" goto :do_jlink\n'
+        'if /i "%~1"=="--flash" goto :do_flash\n'
+        'if /i "%~1"=="-f" goto :do_flash\n'
         "goto :show_help\n\n"
         ":find_elf\n"
         'set "ELF_FILE="\n'
@@ -3412,6 +3604,76 @@ def write_help_bat(
         ")\n"
         "echo [ERROR] ELF file not found. Please run build_debug.bat first. 1>&2\n"
         "exit /b 1\n\n"
+        ":ensure_bin\n"
+        'if /i "%ELF_FILE%"=="%DEFAULT_ELF%" (\n'
+        '    set "FW_FILE=%DEFAULT_BIN%"\n'
+        ") else (\n"
+        '    for %%F in ("%ELF_FILE%") do set "FW_FILE=%%~dpnF.bin"\n'
+        ")\n"
+        "where arm-none-eabi-objcopy >nul 2>&1\n"
+        "if not errorlevel 1 (\n"
+        '    arm-none-eabi-objcopy -O binary "%ELF_FILE%" "%FW_FILE%"\n'
+        "    if errorlevel 1 exit /b %errorlevel%\n"
+        "    goto :eof\n"
+        ")\n"
+        'if exist "%FW_FILE%" goto :eof\n'
+        "echo [ERROR] BIN file not found and arm-none-eabi-objcopy is not available. 1>&2\n"
+        "exit /b 1\n\n"
+        ":resolve_jlink\n"
+        'set "JLINK_BIN="\n'
+        'set "JLINK_SHOW=JLink.exe"\n'
+        'if not "%JLINK_EXE%"=="" (\n'
+        '    set "JLINK_BIN=%JLINK_EXE%"\n'
+        '    if exist "%JLINK_EXE%\\JLink.exe" set "JLINK_BIN=%JLINK_EXE%\\JLink.exe"\n'
+        "    goto :resolve_jlink_show_custom\n"
+        ")\n"
+        "where JLink.exe >nul 2>&1\n"
+        "if not errorlevel 1 (\n"
+        '    for /f "delims=" %%J in (\'where JLink.exe\') do (\n'
+        '        set "JLINK_BIN=%%~fJ"\n'
+        '        set "JLINK_SHOW=JLink.exe"\n'
+        "        goto :eof\n"
+        "    )\n"
+        ")\n"
+        'if not "%CONFIG_JLINK_PATH%"=="" (\n'
+        '    set "JLINK_BIN=%CONFIG_JLINK_PATH%"\n'
+        '    if exist "%CONFIG_JLINK_PATH%\\JLink.exe" set "JLINK_BIN=%CONFIG_JLINK_PATH%\\JLink.exe"\n'
+        "    goto :resolve_jlink_show_custom\n"
+        ")\n"
+        "goto :eof\n\n"
+        ":resolve_jlink_show_custom\n"
+        'set "JLINK_SHOW="%JLINK_BIN%""\n'
+        "goto :eof\n\n"
+        ":generate_jlink_script\n"
+        "call :find_elf || exit /b 1\n"
+        'if "%JLINK_IS_NBU%"=="1" (\n'
+        "    call :ensure_bin || exit /b 1\n"
+        ") else (\n"
+        '    set "FW_FILE=%ELF_FILE%"\n'
+        ")\n"
+        'set "JLINK_SCRIPT=%SCRIPT_DIR%\\flash.jlink"\n'
+        'if "%JLINK_IS_NBU%"=="1" (\n'
+        "    (\n"
+        "        echo r\n"
+        "        echo h\n"
+        "        echo erase 0x48800000 0x4887FFFF\n"
+        '        echo loadbin "%FW_FILE%" 0x48800000\n'
+        "        echo r\n"
+        "        echo g\n"
+        "        echo q\n"
+        '    ) > "%JLINK_SCRIPT%"\n'
+        ") else (\n"
+        "    (\n"
+        "        echo r\n"
+        "        echo h\n"
+        "        echo erase\n"
+        '        echo loadfile "%FW_FILE%"\n'
+        "        echo r\n"
+        "        echo g\n"
+        "        echo q\n"
+        '    ) > "%JLINK_SCRIPT%"\n'
+        ")\n"
+        "goto :eof\n\n"
         ":do_size\n"
         "call :find_elf || exit /b 1\n"
         'echo ^>^>^> ELF: %ELF_FILE%\n'
@@ -3431,6 +3693,48 @@ def write_help_bat(
         "if errorlevel 1 exit /b %errorlevel%\n"
         'for %%F in ("%OUT_BIN%") do echo ^>^>^> Generated BIN: %OUT_BIN% ^(%%~zF bytes^)\n'
         "exit /b 0\n\n"
+        ":do_jlink\n"
+        "call :resolve_jlink\n"
+        "call :generate_jlink_script || exit /b 1\n"
+        'echo ^>^>^> Generated J-Link script: %JLINK_SCRIPT%\n'
+        "echo --- Script Content ---\n"
+        'type "%JLINK_SCRIPT%"\n'
+        "echo --- Command ---\n"
+        'echo %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
+        "echo.\n"
+        'echo Tip: Run "help.bat --flash" to flash directly.\n'
+        "exit /b 0\n\n"
+        ":do_flash\n"
+        "call :resolve_jlink\n"
+        "call :generate_jlink_script || exit /b 1\n"
+        'if "%JLINK_BIN%"=="" (\n'
+        '    for /d %%D in ("%ProgramFiles%\\SEGGER\\JLink*") do (\n'
+        '        if exist "%%~fD\\JLink.exe" (\n'
+        '            set "JLINK_BIN=%%~fD\\JLink.exe"\n'
+        "            goto :do_flash_exec\n"
+        "        )\n"
+        "    )\n"
+        '    for /d %%D in ("%ProgramFiles(x86)%\\SEGGER\\JLink*") do (\n'
+        '        if exist "%%~fD\\JLink.exe" (\n'
+        '            set "JLINK_BIN=%%~fD\\JLink.exe"\n'
+        "            goto :do_flash_exec\n"
+        "        )\n"
+        "    )\n"
+        ")\n"
+        ":do_flash_exec\n"
+        'if "%JLINK_BIN%"=="" (\n'
+        "    echo [ERROR] JLink.exe not found. 1>&2\n"
+        '    echo   Please configure via: mcx-cli init --jlink-path "C:\\Program Files\\SEGGER\\JLink\\JLink.exe" 1>&2\n'
+        '    echo   Or run manually: %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" 1>&2\n'
+        "    exit /b 1\n"
+        ")\n"
+        'if not exist "%JLINK_BIN%" (\n'
+        "    echo [ERROR] Configured J-Link path not found: %JLINK_BIN% 1>&2\n"
+        "    exit /b 1\n"
+        ")\n"
+        'echo ^>^>^> Flashing %JLINK_DEVICE% using "%JLINK_BIN%" ...\n'
+        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
+        "exit /b %errorlevel%\n\n"
         ":show_help\n"
         "where python >nul 2>&1\n"
         "if not errorlevel 1 (\n"
@@ -3453,6 +3757,7 @@ def write_help_md(
     ex: ExampleInfo,
     export_type: str,
     jobs: int = DEFAULT_JOBS,
+    jlink_path: Optional[Path] = None,
 ) -> None:
     """Generate help.md alongside help.bat/help.sh with copy-ready fenced code blocks."""
     assert sdk.mcuxsdk_dir is not None
@@ -3465,6 +3770,7 @@ def write_help_md(
     core_disp = ex.core_id if ex.core_id else "single-core"
     core_flag = f" -- -Dcore_id={ex.core_id}" if ex.core_id else ""
     core_flag_gui = f" -Dcore_id={ex.core_id}" if ex.core_id else ""
+    jlink_disp_cmd, _ = _resolve_jlink_cmd_spec(jlink_path, for_windows=(IS_WINDOWS or is_wsl()))
 
     if IS_WINDOWS:
         win_sdk_path = wsl_to_win_path(sdk.path, "\\")
@@ -3541,6 +3847,8 @@ def write_help_md(
             "```bat\n"
             "help.bat --bin\n"
             "help.bat --size\n"
+            "help.bat --jlink\n"
+            "help.bat --flash\n"
             "```\n\n"
             "手动指令：\n\n"
             "```bat\n"
@@ -3635,6 +3943,8 @@ def write_help_md(
             "```bash\n"
             "./help.sh --bin\n"
             "./help.sh --size\n"
+            "./help.sh --jlink\n"
+            "./help.sh --flash\n"
             "```\n\n"
             "手动指令：\n\n"
             "```bash\n"
@@ -3685,7 +3995,7 @@ def write_help_md(
             "```\n\n"
             "### 方式 B — Windows `JLink.exe` SWD 命令行（OEM Open 态）\n\n"
             "```bat\n"
-            f"JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
+            f"{jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
             "```\n\n"
             "在 `J-Link>` 交互提示符中依次输入：\n\n"
             "```text\n"
@@ -3702,7 +4012,7 @@ def write_help_md(
             f"## 4. Windows 端擦除与烧录（目标设备: `{device_id}`）\n\n"
             "### 方式 A — Windows `JLink.exe` SWD 命令行\n\n"
             "```bat\n"
-            f"JLink.exe -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
+            f"{jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
             "```\n\n"
             "在 `J-Link>` 交互提示符中依次输入：\n\n"
             "```text\n"
@@ -3751,12 +4061,13 @@ def write_help_script(
     ex: ExampleInfo,
     export_type: str,
     jobs: int = DEFAULT_JOBS,
+    jlink_path: Optional[Path] = None,
 ) -> None:
     if IS_WINDOWS:
-        write_help_bat(out_dir, sdk, board, ex, export_type, jobs=jobs)
+        write_help_bat(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
     else:
-        write_help_sh(out_dir, sdk, board, ex, export_type, jobs=jobs)
-    write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs)
+        write_help_sh(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
+    write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
 
 
 def write_default_gitignore(out_dir: Path) -> None:
@@ -3783,6 +4094,7 @@ def write_default_gitignore(out_dir: Path) -> None:
             "/compile_commands.json",
             "/build_log.txt",
             "/linker.ld",
+            "/flash.jlink",
             "/.mcx_cli_standalone_build/",
             "",
             "# Root-level compiled & firmware outputs (never ignore SDK subdirs or prebuilt *.a libraries)",
@@ -3884,7 +4196,7 @@ def init_git_repo(
     print(f">>> 已初始化 Git 仓库并创建基线提交: {commit_msg}")
 
 
-def execute_export(plan: ExportPlan) -> bool:
+def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
     sdk = plan.sdk
     board = plan.board
     ex = plan.example
@@ -3900,7 +4212,7 @@ def execute_export(plan: ExportPlan) -> bool:
     if export_type == "repo":
         write_build_scripts_for_repo_or_freestanding(out_dir, sdk, board, ex, "repo", jobs=jobs)
         write_vscode_compat_files(out_dir, sdk, board, ex, "repo")
-        write_help_script(out_dir, sdk, board, ex, "repo", jobs=jobs)
+        write_help_script(out_dir, sdk, board, ex, "repo", jobs=jobs, jlink_path=jlink_path)
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "repo")
         return True
@@ -3929,7 +4241,7 @@ def execute_export(plan: ExportPlan) -> bool:
             return False
         write_build_scripts_for_repo_or_freestanding(out_dir, sdk, board, ex, "freestanding", jobs=jobs)
         write_vscode_compat_files(out_dir, sdk, board, ex, "freestanding")
-        write_help_script(out_dir, sdk, board, ex, "freestanding", jobs=jobs)
+        write_help_script(out_dir, sdk, board, ex, "freestanding", jobs=jobs, jlink_path=jlink_path)
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "freestanding")
         return True
@@ -3987,7 +4299,7 @@ def execute_export(plan: ExportPlan) -> bool:
 
         enhance_standalone_scripts(out_dir, jobs=jobs)
         write_vscode_compat_files(out_dir, sdk, board, ex, "standalone")
-        write_help_script(out_dir, sdk, board, ex, "standalone", jobs=jobs)
+        write_help_script(out_dir, sdk, board, ex, "standalone", jobs=jobs, jlink_path=jlink_path)
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "standalone")
         return True
@@ -4012,6 +4324,7 @@ def _print_config_summary(cfg: AppConfig, sdks: List[SdkInfo]) -> None:
     print(f"  默认 -j  : -j{cfg.default_jobs}")
     print(f"  TUI 主题 : {cfg.theme}{' (含自定义 colors)' if cfg.colors else ''}")
     print(f"  例程简介 : 底部预留 {cfg.example_detail_lines} 行")
+    print(f"  J-Link   : {cfg.jlink_path if cfg.jlink_path else '未配置 (优先使用系统 PATH 中的 JLink)'}")
     print(f"  默认 SDK : {cfg.default_sdk if cfg.default_sdk else '未指定 (自动选择首个可用 SDK)'}")
     print("  搜索路径 :")
     for p in cfg.sdk_search_paths:
@@ -4033,6 +4346,7 @@ def run_init(
     jobs: Optional[int] = None,
     theme: Optional[str] = None,
     example_detail_lines: Optional[int] = None,
+    jlink_path: Optional[str] = None,
     show_only: bool = False,
 ) -> int:
     cur_cfg = load_config()
@@ -4077,6 +4391,14 @@ def run_init(
             if example_detail_lines is not None
             else cur_cfg.example_detail_lines
         )
+        if jlink_path is not None:
+            chosen_jlink = (
+                None
+                if jlink_path.strip().lower() in ("", "clear", "none")
+                else normalize_user_path(jlink_path)
+            )
+        else:
+            chosen_jlink = cur_cfg.jlink_path
         temp_cfg = AppConfig(
             sdk_search_paths=valid_paths,
             default_sdk=chosen_default,
@@ -4084,6 +4406,7 @@ def run_init(
             theme=chosen_theme,
             colors=dict(cur_cfg.colors),
             example_detail_lines=chosen_detail_lines,
+            jlink_path=chosen_jlink,
             from_file=True,
         )
         sdks = discover_sdks(temp_cfg)
@@ -4149,6 +4472,15 @@ def run_init(
             continue
         break
 
+    if jlink_path is not None:
+        init_jlink = (
+            None
+            if jlink_path.strip().lower() in ("", "clear", "none")
+            else normalize_user_path(jlink_path)
+        )
+    else:
+        init_jlink = cur_cfg.jlink_path
+
     temp_cfg = AppConfig(
         sdk_search_paths=valid_paths,
         default_sdk=normalize_user_path(default_sdk) if default_sdk else cur_cfg.default_sdk,
@@ -4160,6 +4492,7 @@ def run_init(
             if example_detail_lines is not None
             else cur_cfg.example_detail_lines
         ),
+        jlink_path=init_jlink,
         from_file=True,
     )
     sdks = discover_sdks(temp_cfg)
@@ -4219,6 +4552,19 @@ def run_init(
                 temp_cfg.example_detail_lines = int(d_in)
                 break
             print(f"[错误] 请输入 {MIN_EXAMPLE_DETAIL_LINES} 到 {MAX_EXAMPLE_DETAIL_LINES} 之间的整数。")
+
+    if jlink_path is None:
+        cur_jl = str(temp_cfg.jlink_path) if temp_cfg.jlink_path else "未配置"
+        try:
+            jl_in = input(
+                f"\nJ-Link 可执行文件或安装目录路径 [当前: {cur_jl}，直接 Enter 保留，输入 clear 清除] > "
+            ).strip()
+        except EOFError:
+            jl_in = ""
+        if jl_in.lower() in ("clear", "none"):
+            temp_cfg.jlink_path = None
+        elif jl_in:
+            temp_cfg.jlink_path = normalize_user_path(jl_in)
 
     if theme is None:
         if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
@@ -4315,7 +4661,7 @@ def run_wizard(
         print("已退出 mcx-cli。")
         return 0
 
-    ok = execute_export(plan)
+    ok = execute_export(plan, jlink_path=cfg.jlink_path)
     if not ok:
         return 1
 
@@ -4454,6 +4800,11 @@ def main() -> int:
             f"({MIN_EXAMPLE_DETAIL_LINES}~{MAX_EXAMPLE_DETAIL_LINES}, 默认: {DEFAULT_EXAMPLE_DETAIL_LINES})"
         ),
     )
+    init_parser.add_argument(
+        "--jlink-path",
+        default=None,
+        help='设置写入配置的 J-Link 可执行文件或安装目录路径 (输入 "" 或 clear 可清除)',
+    )
 
     args = parser.parse_args()
 
@@ -4476,6 +4827,7 @@ def main() -> int:
             jobs=init_jobs,
             theme=args.theme,
             example_detail_lines=args.example_detail_lines,
+            jlink_path=args.jlink_path,
             show_only=args.show,
         )
 
