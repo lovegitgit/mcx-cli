@@ -29,15 +29,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-try:
-    import curses
-except ImportError:
-    curses = None
-
-try:
-    import yaml
-except ImportError:
-    yaml = None
+import curses
+import yaml
+from west.app.main import WestApp
+from west.version import __version__ as WEST_VERSION
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -782,11 +777,10 @@ def _parse_all_boards_from_yml(yml_path: Path, mcuxsdk_dir: Path) -> List[Tuple[
     rows: List[Tuple[str, str, str, str, str, str, str, int]] = []
 
     parsed = None
-    if yaml is not None:
-        try:
-            parsed = yaml.safe_load(content)
-        except Exception:
-            parsed = None
+    try:
+        parsed = yaml.safe_load(content)
+    except Exception:
+        parsed = None
 
     if isinstance(parsed, dict):
         for top_key, body in parsed.items():
@@ -1081,9 +1075,7 @@ def resolve_theme_spec(
 def selected_attr() -> int:
     if _SELECTED_ATTR:
         return _SELECTED_ATTR
-    if curses is not None:
-        return curses.A_REVERSE | curses.A_BOLD
-    return 0
+    return curses.A_REVERSE | curses.A_BOLD
 
 
 def init_colors(
@@ -1091,9 +1083,6 @@ def init_colors(
     custom_colors: Optional[Dict[str, str]] = None,
 ) -> None:
     global _SELECTED_ATTR
-    if curses is None:
-        _SELECTED_ATTR = 0
-        return
     if not curses.has_colors():
         _SELECTED_ATTR = curses.A_REVERSE | curses.A_BOLD
         return
@@ -2672,6 +2661,12 @@ def wsl_to_win_path(path: Path, slash: str = "/") -> str:
         drive = m.group(1).lower()
         rest = (m.group(2) or "").replace("/", slash)
         return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
+    distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
+    if distro and s.startswith("/"):
+        rel = s.lstrip("/").replace("/", slash)
+        if slash == "\\":
+            return f"\\\\wsl.localhost\\{distro}\\{rel}" if rel else f"\\\\wsl.localhost\\{distro}"
+        return f"//wsl.localhost/{distro}/{rel}" if rel else f"//wsl.localhost/{distro}"
     wslpath_bin = shutil.which("wslpath")
     if wslpath_bin:
         try:
@@ -4196,6 +4191,49 @@ def init_git_repo(
     print(f">>> 已初始化 Git 仓库并创建基线提交: {commit_msg}")
 
 
+def get_west_version() -> str:
+    """Read west version directly via Python API without spawning a subprocess."""
+    return str(WEST_VERSION)
+
+
+def run_west_api(argv: List[str], cwd: Path, env: Dict[str, str]) -> int:
+    """Execute a west command in-process via WestApp Python API for full observability and state control."""
+    ver = str(WEST_VERSION)
+    orig_cwd = os.getcwd()
+    orig_env = dict(os.environ)
+    app: Optional[WestApp] = None
+    rc = 0
+    t0 = time.monotonic()
+
+    try:
+        os.chdir(str(cwd))
+        os.environ.clear()
+        os.environ.update(env)
+        app = WestApp()
+        try:
+            app.run(argv)
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                rc = exc.code
+            elif exc.code is None:
+                rc = 0
+            else:
+                print(exc.code, file=sys.stderr)
+                rc = 1
+        except Exception as exc:
+            print(f"[错误] west API 执行异常: {exc}", file=sys.stderr)
+            rc = 1
+    finally:
+        os.chdir(orig_cwd)
+        os.environ.clear()
+        os.environ.update(orig_env)
+        elapsed = time.monotonic() - t0
+        topdir = app.topdir if app is not None and app.topdir else cwd
+        print(f">>> west API ({ver}) 完成: topdir={topdir}, rc={rc}, 耗时={elapsed:.2f}s")
+
+    return rc
+
+
 def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
     sdk = plan.sdk
     board = plan.board
@@ -4220,10 +4258,7 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
     if export_type == "freestanding":
         if any(out_dir.iterdir()):
             print(f"[信息] 复用/覆盖目标目录: {out_dir}")
-        cmd = [
-            sys.executable,
-            "-m",
-            "west",
+        west_argv = [
             "export_app",
             src_arg,
             "-b",
@@ -4233,11 +4268,11 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             "--bf",
         ]
         if ex.core_id:
-            cmd.extend(["--", f"-Dcore_id={ex.core_id}"])
-        print(f"\n>>> 执行 (并行度=-j{jobs}): (cd {sdk.mcuxsdk_dir} && {' '.join(cmd)})\n")
-        res = subprocess.run(cmd, cwd=str(sdk.mcuxsdk_dir), env=env)
-        if res.returncode != 0:
-            print(f"\n[错误] west export_app 失败 (退出码 {res.returncode})。")
+            west_argv.extend(["--", f"-Dcore_id={ex.core_id}"])
+        print(f"\n>>> 调用 west Python API (并行度=-j{jobs}): (cwd={sdk.mcuxsdk_dir}) west {' '.join(west_argv)}\n")
+        rc = run_west_api(west_argv, cwd=sdk.mcuxsdk_dir, env=env)
+        if rc != 0:
+            print(f"\n[错误] west export_app 失败 (退出码 {rc})。")
             return False
         write_build_scripts_for_repo_or_freestanding(out_dir, sdk, board, ex, "freestanding", jobs=jobs)
         write_vscode_compat_files(out_dir, sdk, board, ex, "freestanding")
@@ -4252,10 +4287,7 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "west",
+        west_argv = [
             "build",
             "-p",
             "always",
@@ -4273,14 +4305,14 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             f"-o=-j{jobs}",
         ]
         if ex.core_id:
-            cmd.extend(["--", f"-Dcore_id={ex.core_id}"])
+            west_argv.extend(["--", f"-Dcore_id={ex.core_id}"])
 
-        print(f"\n>>> 在目标目录原地生成 standalone 工程 (并行度=-j{jobs}):")
-        print(f"    (cd {sdk.mcuxsdk_dir} && {' '.join(cmd)})\n")
+        print(f"\n>>> 在目标目录原地调用 west Python API 生成 standalone 工程 (并行度=-j{jobs}):")
+        print(f"    (cwd={sdk.mcuxsdk_dir}) west {' '.join(west_argv)}\n")
         try:
-            res = subprocess.run(cmd, cwd=str(sdk.mcuxsdk_dir), env=env)
-            if res.returncode != 0:
-                print(f"\n[错误] west build -t standalone_project 失败 (退出码 {res.returncode})。")
+            rc = run_west_api(west_argv, cwd=sdk.mcuxsdk_dir, env=env)
+            if rc != 0:
+                print(f"\n[错误] west build -t standalone_project 失败 (退出码 {rc})。")
                 return False
 
             armgcc_sub = stage_dir / "armgcc"
@@ -4567,7 +4599,7 @@ def run_init(
             temp_cfg.jlink_path = normalize_user_path(jl_in)
 
     if theme is None:
-        if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
+        if sys.stdin.isatty() and sys.stdout.isatty():
             os.environ.setdefault("ESCDELAY", "25")
             picked_theme = curses.wrapper(tui_select_theme, temp_cfg.theme)
             if picked_theme is not None:
@@ -4641,11 +4673,6 @@ def run_wizard(
             print("  mcx-cli init")
             return 1
 
-    if curses is None:
-        print("[错误] 当前 Python 缺少 curses 模块 (Windows 交互式 TUI 需要安装 windows-curses)。")
-        print("       请先运行: python -m pip install windows-curses")
-        return 1
-
     eff_jobs = initial_jobs if initial_jobs is not None else cfg.default_jobs
     eff_theme = theme if theme in VALID_THEMES else cfg.theme
     plan = curses.wrapper(
@@ -4707,6 +4734,7 @@ def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) 
         print("  [提示] MCUXpresso Installer 不会自动配置 ARMGCC_DIR，请手动设置为 Arm GNU Toolchain 解压路径。")
     print(f"ninja: {shutil.which('ninja', path=env['PATH'])}")
     print(f"ruby : {shutil.which('ruby', path=env['PATH'])}")
+    print(f"west : {get_west_version() or 'NOT FOUND'}")
 
     sdks = discover_sdks(cfg)
     print(f"Discovered {len(sdks)} SDKs:")
