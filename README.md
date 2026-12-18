@@ -10,7 +10,7 @@
 
 - **双平台原生支持（Windows + Linux/WSL2）**：
   - 安装 `mcx-cli` wheel 后在 Linux 与 Windows 均可直接运行。
-  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`help.sh` 与 `help.md`（同时保留 Windows 端 `JLink.exe` / `blhost.exe` 烧录路径）。
+  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`help.sh` 与 `help.md`（支持 Linux `JLinkExe` 和 WSL2 调用 Windows `JLink.exe`）。
   - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`help.bat` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
 - **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
 - **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64），内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
@@ -118,6 +118,14 @@ mcx-cli init --theme auto
 
 ## 导出工程后的日常使用
 
+导出时，`mcx-cli` 根据 SDK 的 Board 和 Core 推导 J-Link Device。找不到可执行的 J-Link Commander 时，直接使用 SDK 设备名，跳过列表查询。找到 Commander 后，通过 `ExpDevList` 离线核对，优先使用精确匹配的名称，其次按核心、封装或开发板文档中的完整 PartNumber 匹配唯一候选。列表读取失败或没有可靠候选时，保留 SDK 设备名并提示核对。
+
+Linux / WSL2 依次检查 `JLINK_EXE`、`PATH` 中的 Commander、`jlink_path` 和 `~/.bashrc` 中的 `alias jlink`。仅解析直接指向 `JLink.exe` 或 `JLinkExe` 的绝对路径，不执行 Shell 配置。WSL2 还会查找 Windows 的 SEGGER 安装目录。不会将 OpenJDK 的 `/usr/bin/jlink` 当作 Commander。
+
+如果 SDK 也未提供设备名，`--jlink` 和 `--flash` 会停止并显示 [NXP 开发板文档](https://mcuxpresso.nxp.com/mcuxsdk/latest/boards/index.html)。更换 J-Link 版本后，重新导出工程可按新版本的设备列表重新匹配。
+
+`--flash` 使用 `loadfile` 加载当前 ELF，不执行整片擦除。BLE / Wi-Fi 例程所需的无线固件请按帮助中列出的 SDK 文档单独确认和烧录。
+
 进入导出目录（以 `<board>_<example>_sta` 为例）：
 
 ### Linux / WSL2
@@ -127,7 +135,7 @@ mcx-cli init --theme auto
 ./build_release.sh       # 编译 Release 版本
 ./clean.sh               # 清理构建产物
 
-./help.sh                # 查看工程信息与 Windows 端 JLink / blhost 烧录命令
+./help.sh                # 查看工程信息、J-Link 烧录命令与开发板文档
 ./help.sh --size         # 查看 Flash / RAM 占用汇总及各段大小
 ./help.sh --bin          # 将当前 ELF 转换为 BIN 文件
 ./help.sh --jlink        # 一键生成 flash.jlink 烧录脚本并提示调用指令
@@ -141,7 +149,7 @@ build_debug.bat          # 编译 Debug 版本（支持 -j N 覆盖并行度）
 build_release.bat        # 编译 Release 版本
 clean.bat                # 清理构建产物
 
-help.bat                 # 查看工程信息与 JLink / blhost 烧录命令
+help.bat                 # 查看工程信息、J-Link 烧录命令与开发板文档
 help.bat --size          # 查看 Flash / RAM 占用汇总及各段大小
 help.bat --bin           # 将当前 ELF 转换为 BIN 文件
 help.bat --jlink         # 一键生成 flash.jlink 烧录脚本并提示调用指令

@@ -12,15 +12,18 @@ Features:
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import locale
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2748,6 +2751,270 @@ def detect_board_device_id(sdk: SdkInfo, board: str) -> str:
     return board
 
 
+def _chip_config(sdk_dir: Path, board_dir: Path, device: str, core_id: str) -> str:
+    """Read the selected device/core metadata through the board's SDK include."""
+    try:
+        variables = (board_dir / "variable.cmake").read_text(encoding="utf-8", errors="ignore")
+        include = re.search(
+            r"(?m)^\s*include\s*\(\s*\$\{SdkRootDirPath\}/devices/(\w[\w.]*)/"
+            r"([\w.]+|\$\{soc_series\})/\$\{device\}/variable\.cmake",
+            variables,
+        )
+        if not include or not re.fullmatch(r"\w*", core_id):
+            return ""
+        family, series = include.groups()
+        if series == "${soc_series}":
+            match = re.search(r"mcux_set_variable\s*\(\s*soc_series\s+([\w.]+)\s*\)", variables)
+            if not match:
+                return ""
+            series = match.group(1)
+        chip_dir = sdk_dir / "devices" / family / series / device
+        return (chip_dir / core_id / "Kconfig.chip").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _chip_default(chip: str, key: str) -> str:
+    match = re.search(rf'(?m)^config {key}\s+string\s+default\s+"([\w.-]+)"', chip)
+    return match.group(1) if match else ""
+
+
+def _runner_device(board_dir: Path, device: str, core_id: str, chip: str) -> str:
+    """Resolve the SDK runner's target without executing CMake."""
+    try:
+        runner = (board_dir / "board_runner.cmake").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+    # SDK runners use flat if/elseif branches or a single unconditional device.
+    active = True
+    for line in runner.splitlines():
+        line = line.partition("#")[0].strip()
+        if re.match(r"(?:if|elseif|else)\s*\(", line):
+            condition = re.fullmatch(r'(?:else)?if\s*\(\s*"?\$\{core_id\}"?\s+STREQUAL\s+"?(\w+)"?\s*\)', line)
+            active = bool(condition and condition.group(1) == core_id)
+        elif re.match(r"endif\s*\(", line):
+            active = True
+        elif active:
+            match = re.match(r'board_runner_args\s*\(\s*jlink\s+"?--device=([^"\s)]+)', line)
+            if not match:
+                continue
+            target = match.group(1)
+            if re.fullmatch(r"[\w.-]+", target):
+                return target
+            template = re.fullmatch(
+                r"\$\{CONFIG_MCUX_(TOOLCHAIN_JLINK_CPU_IDENTIFIER|HW_DEVICE_ID)\}(_\w+)?", target
+            )
+            if not template:
+                return ""
+            if template.group(1) == "TOOLCHAIN_JLINK_CPU_IDENTIFIER":
+                device = _chip_default(chip, "MCUX_TOOLCHAIN_JLINK_CPU_IDENTIFIER") or device
+            return device + (template.group(2) or "") if device else ""
+    return ""
+
+
+def _bash_jlink_alias() -> Optional[Path]:
+    """Read a literal Commander path without sourcing the user's shell startup file."""
+    definition = ""
+    try:
+        with (Path.home() / ".bashrc").open(encoding="utf-8", errors="ignore") as stream:
+            for line in stream:
+                if re.match(r"^\s*alias\s+jlink=", line):
+                    definition = line.partition("=")[2]
+        values = shlex.split(definition, comments=True)
+        if len(values) != 1:
+            return None
+        command = shlex.split(values[0])
+    except (OSError, ValueError):
+        return None
+    if len(command) != 1:
+        return None
+    candidate = Path(command[0]).expanduser()
+    if not candidate.is_absolute() or candidate.name.lower() not in ("jlink.exe", "jlinkexe"):
+        return None
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _find_jlink_executable(jlink_path: Optional[Path]) -> Optional[Path]:
+    """Follow the generated scripts' executable search order before querying Commander."""
+    windows = IS_WINDOWS or is_wsl()
+    name = "JLink.exe" if windows else "JLinkExe"
+    override = os.environ.get("JLINK_EXE")
+    found = shutil.which(override or name)
+    if found:
+        return Path(found).absolute()
+    path = Path(override) if override else jlink_path
+    if path:
+        candidate = path / name if path.is_dir() else path
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.absolute()
+        return None
+    if not IS_WINDOWS:
+        alias = _bash_jlink_alias()
+        if alias:
+            return alias
+    if windows:
+        for folder in ("Program Files", "Program Files (x86)"):
+            root = Path("C:/" if IS_WINDOWS else "/mnt/c") / folder / "SEGGER"
+            for candidate in sorted(root.glob("JLink*/JLink.exe")):
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return candidate
+    return None
+
+
+def _jlink_devices(out_dir: Path, executable: Path) -> set[str]:
+    """Export the installed Commander's NXP device list without connecting to a target."""
+    # Relative filenames also work with Windows Commander from a WSL workspace.
+    try:
+        with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+            script = Path(tmp) / "list.jlink"
+            script.write_text("ExpDevList devices.txt\nq\n", encoding="ascii")
+            subprocess.run(
+                [str(executable), "-NoGui", "1", "-AutoConnect", "0", "-CommandFile", script.name],
+                cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, check=True,
+            )
+            with (Path(tmp) / "devices.txt").open(encoding="utf-8", errors="replace") as stream:
+                return {
+                    row[1] for row in csv.reader(stream, skipinitialspace=True)
+                    if len(row) >= 2 and row[0] in ("NXP", "Freescale")
+                }
+    except (OSError, subprocess.SubprocessError, csv.Error):
+        return set()
+
+
+def _jlink_core_suffix(core_id: str) -> str:
+    core = re.fullmatch(r"cm(\d+)(?:_core(\d+))?", core_id)
+    if not core:
+        return ""
+    suffix = f"_M{core.group(1)}"
+    if core.group(2):
+        suffix += f"_{core.group(2)}"
+    return suffix
+
+
+def _match_jlink_device(
+    target: str, device: str, core_id: str, supported: set[str], index: Optional[Path],
+) -> str:
+    """Keep the SDK target unless the installed list gives an unambiguous alternative."""
+    if not supported or target in supported:
+        return target
+    aliases = [name for name in supported if name.casefold() == target.casefold()]
+    if len(aliases) == 1:
+        return aliases[0]
+    if not device:
+        return target
+    suffix = _jlink_core_suffix(core_id)
+    if suffix and device + suffix in supported:
+        return device + suffix
+
+    # SEGGER uses lowercase xxx for package characters in some full part numbers.
+    matches = [
+        name for name in supported
+        if name.startswith(device) and "xxx" in name
+        and re.fullmatch(re.escape(name).replace("xxx", "[A-Za-z0-9]{3}"), target)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+
+    # Short SDK identifiers may omit a variant that the board documentation specifies.
+    if index and target == device:
+        try:
+            text = index.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return target
+        parts = re.findall(r"(?m)^\s*-\s*PartNumber:\s*([A-Za-z0-9]+)\s*$", text)
+        if len(parts) == 1:
+            matches = [name for name in supported if name.startswith(device) and parts[0].startswith(name)]
+            if len(matches) == 1:
+                return matches[0]
+    return target
+
+
+@dataclass
+class _FlashHelp:
+    device: str
+    url: str
+    notes: List[str]
+    executable: Optional[Path]
+
+
+def _flash_help(
+    out_dir: Path, sdk: SdkInfo, board: str, ex: ExampleInfo, jlink_path: Optional[Path],
+) -> _FlashHelp:
+    assert sdk.mcuxsdk_dir is not None
+    root = sdk.mcuxsdk_dir
+    board_dir = root / "examples" / "_boards" / board
+    device = detect_board_device_id(sdk, board)
+    if device == board:
+        device = ""
+    chip = _chip_config(root, board_dir, device, ex.core_id)
+    core = ex.core_id or _chip_default(chip, "MCUX_HW_CORE_ID")
+    target = _runner_device(board_dir, device, core, chip)
+    # Some boards declare a single runner for a different core than the example.
+    suffix = _jlink_core_suffix(core)
+    if suffix and re.search(r"_M\d+(?:_\d+)?$", target) and not target.endswith(suffix):
+        target = ""
+    if not target:
+        target = _chip_default(chip, "MCUX_TOOLCHAIN_JLINK_CPU_IDENTIFIER") or device
+
+    docs = root / "docs" / "boards"
+    index = next(docs.glob(f"*/{board}/index.rst"), None)
+    url = "https://mcuxpresso.nxp.com/mcuxsdk/latest/boards/"
+    if index:
+        url += index.parent.relative_to(docs).as_posix() + "/"
+    url += "index.html"
+
+    executable = _find_jlink_executable(jlink_path) if target else None
+    supported = _jlink_devices(out_dir, executable) if executable else set()
+    selected = _match_jlink_device(target, device, core, supported, index)
+    notes = []
+    if not selected:
+        keywords = " ".join(word for word in (board, device, core) if word)
+        notes.append(f"无法确认 J-Link Device，请在 NXP 文档中搜索 {keywords}。")
+    elif not executable:
+        notes.append(f"未找到 J-Link Commander，沿用 SDK 设备名 {selected}。")
+    elif not supported:
+        notes.append(f"未取得本机 J-Link 支持列表，沿用 SDK 设备名 {selected}。")
+    elif selected not in supported:
+        notes.append(f"本机 J-Link 列表未收录 {target}，保留 SDK 设备名。烧录前请核对目标。")
+    elif target and selected != target:
+        notes.append(f"SDK 设备名 {target}，本机 J-Link 匹配到 {selected}。")
+    if supported and device and selected not in supported:
+        candidates = sorted(name for name in supported if name.startswith(device))
+        if candidates:
+            notes.append("本机 J-Link 候选（仅供核对） " + ", ".join(candidates))
+
+    # Match protocol names in example metadata, independently of the board and core.
+    metadata = " ".join((ex.rel_path, ex.category, ex.name, ex.brief))
+    ble = re.search(r"(?i)(?<![a-z0-9])(?:ble|bluetooth)(?![a-z0-9])", metadata)
+    wifi = re.search(r"(?i)(?<![a-z0-9])(?:wi[- ]?fi|wlan)(?![a-z0-9])", metadata)
+    if ble or wifi:
+        notes.append("运行 BLE / Wi-Fi 应用前，请按开发板和 SDK 版本确认并烧录所需的无线固件。")
+        guides = []
+        if index and ble:
+            topics = index.parent / "gettingStarted" / "topics"
+            guides.extend(sorted(topics.glob("program_*firmware*.md")))
+        example = root / ex.rel_path
+        board_example = board_dir / ex.rel_path.removeprefix("examples/")
+        for path in (
+            board_example / "example_board_readme.md",
+            board_example.parent / "example_board_readme.md",
+            board_example.parent / "common" / "wifi_examples_readme.md",
+            example / "readme.md",
+            example.parent / "readme.md",
+        ):
+            if path.is_file():
+                guides.append(path)
+                break
+        for guide in guides:
+            notes.append("SDK 文档 " + (wsl_to_win_path(guide, "\\") if IS_WINDOWS else str(guide)))
+    notes.append(f"NXP MCUXpresso SDK 文档（{board}） {url}")
+    return _FlashHelp(selected, url, notes, executable)
+
+
 def detect_win_mcuxpressotools() -> Tuple[str, str, str]:
     default_tc = "${userHome}/.mcuxpressotools/arm-gnu-toolchain-14.2.rel1-mingw-w64-x86_64-arm-none-eabi"
     default_venv = "${userHome}/.mcuxpressotools/.mcux-venv-3.12/Scripts"
@@ -3061,16 +3328,16 @@ def write_help_sh(
     export_type: str,
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
+    flash: Optional[_FlashHelp] = None,
 ) -> None:
-    is_nbu = (ex.core_id == "cm33_core1") or ("nbu" in ex.name.lower())
-    is_w72_kw47 = any(k in board.lower() for k in ("mcxw72", "kw47"))
-    device_id = detect_board_device_id(sdk, board)
+    flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
+    device_id = flash.device
     art = detect_artifact_names(out_dir, ex, export_type)
     win_out_dir = wsl_to_win_path(out_dir, "\\")
     default_jobs = max(1, jobs)
-    wsl_env = is_wsl()
-    jlink_disp_cmd, config_jlink_posix = _resolve_jlink_cmd_spec(jlink_path, for_windows=wsl_env)
-    config_jlink_escaped = config_jlink_posix.replace('"', '\\"')
+    wsl_env = is_wsl() and (not flash.executable or flash.executable.suffix.lower() == ".exe")
+    jlink_disp_cmd, config_jlink_posix = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=wsl_env)
+    config_jlink_escaped = shlex.quote(config_jlink_posix)
     jlink_script_arg = (
         wsl_to_win_path(out_dir / "flash.jlink", "\\") if wsl_env else str(out_dir / "flash.jlink")
     )
@@ -3105,49 +3372,25 @@ def write_help_sh(
   # (4) 查看各段链接地址 (VMA / LMA):
   arm-none-eabi-objdump -h "{art['linux_elf']}" """
 
-    if is_nbu and is_w72_kw47:
-        flash_section = f"""[5] NBU 射频核 (cm33_core1) Windows 端擦除与烧录指令 (MCX W72 / KW47 Open NBU):
-  方式 A — Windows blhost.exe (ROM ISP 模式，推荐；烧录前先擦除 NBU Radio Flash):
-     # 1) 按住开发板 ISP 按键上电进入 ROM ISP (FRDM-MCXW72: SW3, KW47-EVK/LOC: SW4)
-     # 2) 设备管理器确认 COM 口号后，先握手，再擦除 NBU Flash (memoryID=2)、写入 0x48800000、复位:
-     blhost.exe -p COMx get-property 1
-     blhost.exe -p COMx flash-erase-all 2
-     blhost.exe -p COMx write-memory 0x48800000 "{art['win_bin']}"
-     blhost.exe -p COMx reset
-     # (若芯片已处于 OEM Closed 安全生命周期，需打包签名 .sb3 后改用:)
-     # blhost.exe -p COMx receive-sb-file "{art['win_art_dir']}\\nbu_signed.sb3"
-
-  方式 B — Windows JLink.exe SWD 命令行 (OEM Open 态支持免认证调试 NBU，先擦除 0x48800000-0x4887FFFF):
-     # 一键生成 flash.jlink 或直接烧录: ./help.sh --jlink  |  ./help.sh --flash
-     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
-     # 或交互模式依次输入: h -> erase 0x48800000 0x4887FFFF -> loadbin "{art['win_bin']}" 0x48800000 -> r -> g -> q"""
-    else:
+    if device_id:
         west_flash_block = ""
         if export_type != "standalone":
             west_flash_block = f"""
 
-  方式 C — WSL2 west flash (调试器接入 WSL2 后可用):
+  方式 B — WSL2 west flash (调试器接入 WSL2 后可用):
      cd "{sdk.mcuxsdk_dir}" && west flash -d "{out_dir}/build_debug\""""
 
-        flash_section = f"""[5] {"WSL2 -> Windows JLink.exe" if wsl_env else "Linux JLinkExe"} 擦除与烧录指令 (目标设备: {device_id}):
+        flash_commands = """    ./help.sh --jlink    # 生成 flash.jlink 并显示调用命令
+    ./help.sh --flash    # 使用 J-Link 烧录当前 ELF"""
+        flash_section = f"""[5] {"WSL2 -> Windows JLink.exe" if wsl_env else "Linux JLinkExe"} 烧录指令 (目标设备: {device_id}):
   方式 A — J-Link SWD 命令行 (一键生成脚本: ./help.sh --jlink | 一键烧录: ./help.sh --flash):
      {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
      # 或交互模式依次输入:
-     # J-Link> h -> erase -> loadfile "{art['win_elf'] if wsl_env else art['linux_elf']}" -> r -> g -> q
-     # (或先执行 ./help.sh --bin 生成 .bin 后烧录: loadbin "{art['win_bin'] if wsl_env else art['linux_bin']}" 0x0)
-
-  方式 B — Windows blhost.exe (ROM ISP 模式；需先生成 .bin，按住 ISP 按键上电后擦除 Main Flash 并写入):
-     blhost.exe -p COMx get-property 1
-     blhost.exe -p COMx flash-erase-all 0
-     # (如需按区擦除前 N 字节，8KB 对齐: blhost.exe -p COMx flash-erase-region 0x0 <byte_count>)
-     blhost.exe -p COMx write-memory 0x0 "{art['win_bin']}"
-     blhost.exe -p COMx reset{west_flash_block}"""
-
-    nbu_note = ""
-    if is_w72_kw47 and not is_nbu:
-        nbu_note = """
-[6] 无线例程特别提醒 (MCX W72 / KW47):
-  运行 BLE / 802.15.4 例程前，请确保芯片 NBU 核 (0x48800000) 已烧录与当前 SDK 版本匹配的 NBU 固件！"""
+     # J-Link> h -> loadfile "{art['win_elf'] if wsl_env else art['linux_elf']}" -> r -> g -> q{west_flash_block}"""
+    else:
+        flash_commands = ""
+        flash_section = "[5] 未确认 J-Link 目标，已停用 --jlink 和 --flash。"
+    flash_section += "\n\n" + "\n".join(f"  {line}" for line in flash.notes)
 
     help_content = f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -3163,8 +3406,7 @@ fi
 DEFAULT_ELF="{art['linux_elf']}"
 DEFAULT_BIN="{art['linux_bin']}"
 JLINK_DEVICE="{device_id}"
-JLINK_IS_NBU={"1" if (is_nbu and is_w72_kw47) else "0"}
-CONFIG_JLINK_PATH="{config_jlink_escaped}"
+CONFIG_JLINK_PATH={config_jlink_escaped}
 
 is_wsl() {{
   [ -n "${{WSL_DISTRO_NAME:-}}" ] && return 0
@@ -3184,19 +3426,6 @@ find_elf() {{
   fi
   echo "[错误] 未找到 ELF 文件，请先执行 ./build_debug.sh 编译！" >&2
   return 1
-}}
-
-ensure_bin() {{
-  local elf_file="$1"
-  local out_bin="${{elf_file%.elf}}.bin"
-  if [ "$elf_file" = "$DEFAULT_ELF" ]; then
-    out_bin="$DEFAULT_BIN"
-  fi
-  if [ ! -f "$out_bin" ] || [ "$elf_file" -nt "$out_bin" ]; then
-    arm-none-eabi-objcopy -O binary "$elf_file" "$out_bin"
-    echo ">>> 已生成 BIN: $out_bin ($(ls -lh "$out_bin" | awk '{{print $5}}'))" >&2
-  fi
-  echo "$out_bin"
 }}
 
 resolve_jlink() {{
@@ -3236,16 +3465,14 @@ resolve_jlink() {{
 }}
 
 generate_jlink_script() {{
-  local elf_file fw_file fw_arg
-  elf_file="$(find_elf)"
-  if [ "$JLINK_IS_NBU" = "1" ]; then
-    fw_file="$(ensure_bin "$elf_file")"
-  else
-    fw_file="$elf_file"
+  if [ -z "$JLINK_DEVICE" ]; then
+    echo "[错误] 无法确认 J-Link 目标，请查阅 {flash.url}" >&2
+    return 1
   fi
-
+  local fw_file fw_arg
+  fw_file="$(find_elf)"
   JLINK_SCRIPT="$SCRIPT_DIR/flash.jlink"
-  if is_wsl && command -v wslpath >/dev/null 2>&1; then
+  if is_wsl && [[ "${{JLINK_BIN:-$JLINK_SHORT}}" == *.[eE][xX][eE] ]] && command -v wslpath >/dev/null 2>&1; then
     fw_arg="$(wslpath -w "$fw_file")"
     JLINK_CMD_FILE_ARG="$(wslpath -w "$JLINK_SCRIPT")"
   else
@@ -3253,27 +3480,14 @@ generate_jlink_script() {{
     JLINK_CMD_FILE_ARG="$JLINK_SCRIPT"
   fi
 
-  if [ "$JLINK_IS_NBU" = "1" ]; then
-    cat > "$JLINK_SCRIPT" <<JEOF
+  cat > "$JLINK_SCRIPT" <<JEOF
 r
 h
-erase 0x48800000 0x4887FFFF
-loadbin "$fw_arg" 0x48800000
-r
-g
-q
-JEOF
-  else
-    cat > "$JLINK_SCRIPT" <<JEOF
-r
-h
-erase
 loadfile "$fw_arg"
 r
 g
 q
 JEOF
-  fi
 }}
 
 case "${{1:-}}" in
@@ -3350,8 +3564,7 @@ cat << 'EOF'
     ./help.sh            # 显示本说明
     ./help.sh --size     # 直接查看当前编译产物 Flash / RAM 占用
     ./help.sh --bin      # 直接将当前 ELF 转换为 BIN 文件
-    ./help.sh --jlink    # 一键生成 flash.jlink 烧录脚本并提示调用指令
-    ./help.sh --flash    # 生成 flash.jlink 并直接调用 J-Link 烧录 (WSL2 自动调 Windows JLink.exe)
+{flash_commands}
 
 [1] 工程与产物信息:
   SDK        : {sdk.name} ({sdk.version})
@@ -3378,7 +3591,7 @@ cat << 'EOF'
 
 {objcopy_and_size_section}
 
-{flash_section}{nbu_note}
+{flash_section}
 
 [IDE 兼容] Windows MCUXpresso for VS Code 说明:
   - 已生成 .vscode/(mcuxpresso-tools.json, settings.json, c_cpp_properties.json, tasks.json, launch.json)
@@ -3402,12 +3615,12 @@ def write_help_bat(
     export_type: str,
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
+    flash: Optional[_FlashHelp] = None,
 ) -> None:
     """Generate Windows-native help.bat containing only Windows paths and ARMGCC_DIR setup guidance."""
     assert sdk.mcuxsdk_dir is not None
-    is_nbu = (ex.core_id == "cm33_core1") or ("nbu" in ex.name.lower())
-    is_w72_kw47 = any(k in board.lower() for k in ("mcxw72", "kw47"))
-    device_id = detect_board_device_id(sdk, board)
+    flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
+    device_id = flash.device
     art = detect_artifact_names(out_dir, ex, export_type)
     win_sdk_path = wsl_to_win_path(sdk.path, "\\")
     win_mcuxsdk_dir = wsl_to_win_path(sdk.mcuxsdk_dir, "\\")
@@ -3458,49 +3671,25 @@ def write_help_bat(
   # (4) 查看各段链接地址 (VMA / LMA):
   arm-none-eabi-objdump -h "{art['win_elf']}" """
 
-    if is_nbu and is_w72_kw47:
-        flash_section = f"""[5] NBU 射频核 (cm33_core1) Windows 端擦除与烧录指令 (MCX W72 / KW47 Open NBU):
-  方式 A — Windows blhost.exe (ROM ISP 模式，推荐；烧录前先擦除 NBU Radio Flash):
-     # 1) 按住开发板 ISP 按键上电进入 ROM ISP (FRDM-MCXW72: SW3, KW47-EVK/LOC: SW4)
-     # 2) 设备管理器确认 COM 口号后，先握手，再擦除 NBU Flash (memoryID=2)、写入 0x48800000、复位:
-     blhost.exe -p COMx get-property 1
-     blhost.exe -p COMx flash-erase-all 2
-     blhost.exe -p COMx write-memory 0x48800000 "{art['win_bin']}"
-     blhost.exe -p COMx reset
-     # (若芯片已处于 OEM Closed 安全生命周期，需打包签名 .sb3 后改用:)
-     # blhost.exe -p COMx receive-sb-file "{art['win_art_dir']}\\nbu_signed.sb3"
-
-  方式 B — Windows JLink.exe SWD 命令行 (OEM Open 态支持免认证调试 NBU，先擦除 0x48800000-0x4887FFFF):
-     # 一键生成 flash.jlink 或直接烧录: help.bat --jlink  |  help.bat --flash
-     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
-     # 或交互模式依次输入: h -> erase 0x48800000 0x4887FFFF -> loadbin "{art['win_bin']}" 0x48800000 -> r -> g -> q"""
-    else:
+    if device_id:
         west_flash_block = ""
         if export_type != "standalone":
             west_flash_block = f"""
 
-  方式 C — Windows west flash:
+  方式 B — Windows west flash:
      cd /d "{win_mcuxsdk_dir}" && python -m west flash -d "{win_out_dir}\\build_debug\""""
 
-        flash_section = f"""[5] Windows 端擦除与烧录指令 (目标设备: {device_id}):
+        flash_commands = """    help.bat --jlink    # 生成 flash.jlink 并显示调用命令
+    help.bat --flash    # 使用 J-Link 烧录当前 ELF"""
+        flash_section = f"""[5] Windows 端烧录指令 (目标设备: {device_id}):
   方式 A — Windows JLink.exe SWD 命令行 (一键生成脚本: help.bat --jlink | 一键烧录: help.bat --flash):
      {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
      # 或交互模式依次输入:
-     # J-Link> h -> erase -> loadfile "{art['win_elf']}" -> r -> g -> q
-     # (或先执行 help.bat --bin 生成 .bin 后烧录: loadbin "{art['win_bin']}" 0x0)
-
-  方式 B — Windows blhost.exe (ROM ISP 模式；需先生成 .bin，按住 ISP 按键上电后擦除 Main Flash 并写入):
-     blhost.exe -p COMx get-property 1
-     blhost.exe -p COMx flash-erase-all 0
-     # (如需按区擦除前 N 字节，8KB 对齐: blhost.exe -p COMx flash-erase-region 0x0 <byte_count>)
-     blhost.exe -p COMx write-memory 0x0 "{art['win_bin']}"
-     blhost.exe -p COMx reset{west_flash_block}"""
-
-    nbu_note = ""
-    if is_w72_kw47 and not is_nbu:
-        nbu_note = """
-[6] 无线例程特别提醒 (MCX W72 / KW47):
-  运行 BLE / 802.15.4 例程前，请确保芯片 NBU 核 (0x48800000) 已烧录与当前 SDK 版本匹配的 NBU 固件！"""
+     # J-Link> h -> loadfile "{art['win_elf']}" -> r -> g -> q{west_flash_block}"""
+    else:
+        flash_commands = ""
+        flash_section = "[5] 未确认 J-Link 目标，已停用 --jlink 和 --flash。"
+    flash_section += "\n\n" + "\n".join(f"  {line}" for line in flash.notes)
 
     help_text = f"""========================================================================
   MCX-CLI 导出工程使用说明 ({ex.name})
@@ -3509,8 +3698,7 @@ def write_help_bat(
     help.bat            # 显示本说明
     help.bat --size     # 直接查看当前编译产物 Flash / RAM 占用
     help.bat --bin      # 直接将当前 ELF 转换为 BIN 文件
-    help.bat --jlink    # 一键生成 flash.jlink 烧录脚本并提示调用指令
-    help.bat --flash    # 生成 flash.jlink 并直接调用 JLink.exe 烧录
+{flash_commands}
 
 [1] 工程与产物信息:
   SDK        : {sdk.name} ({sdk.version})
@@ -3539,7 +3727,7 @@ def write_help_bat(
 
 {objcopy_and_size_section}
 
-{flash_section}{nbu_note}
+{flash_section}
 
 [IDE 兼容] Windows MCUXpresso for VS Code 说明:
   - 已生成 .vscode\\(mcuxpresso-tools.json, settings.json, c_cpp_properties.json, tasks.json, launch.json)
@@ -3576,7 +3764,6 @@ def write_help_bat(
         f'set "DEFAULT_ELF={art["win_elf"]}"\n'
         f'set "DEFAULT_BIN={art["win_bin"]}"\n'
         f'set "JLINK_DEVICE={device_id}"\n'
-        f'set "JLINK_IS_NBU={1 if (is_nbu and is_w72_kw47) else 0}"\n'
         f'set "CONFIG_JLINK_PATH={config_jlink_win}"\n\n'
         'if /i "%~1"=="--size" goto :do_size\n'
         'if /i "%~1"=="-s" goto :do_size\n'
@@ -3598,21 +3785,6 @@ def write_help_bat(
         "    goto :eof\n"
         ")\n"
         "echo [ERROR] ELF file not found. Please run build_debug.bat first. 1>&2\n"
-        "exit /b 1\n\n"
-        ":ensure_bin\n"
-        'if /i "%ELF_FILE%"=="%DEFAULT_ELF%" (\n'
-        '    set "FW_FILE=%DEFAULT_BIN%"\n'
-        ") else (\n"
-        '    for %%F in ("%ELF_FILE%") do set "FW_FILE=%%~dpnF.bin"\n'
-        ")\n"
-        "where arm-none-eabi-objcopy >nul 2>&1\n"
-        "if not errorlevel 1 (\n"
-        '    arm-none-eabi-objcopy -O binary "%ELF_FILE%" "%FW_FILE%"\n'
-        "    if errorlevel 1 exit /b %errorlevel%\n"
-        "    goto :eof\n"
-        ")\n"
-        'if exist "%FW_FILE%" goto :eof\n'
-        "echo [ERROR] BIN file not found and arm-none-eabi-objcopy is not available. 1>&2\n"
         "exit /b 1\n\n"
         ":resolve_jlink\n"
         'set "JLINK_BIN="\n'
@@ -3640,34 +3812,20 @@ def write_help_bat(
         'set "JLINK_SHOW="%JLINK_BIN%""\n'
         "goto :eof\n\n"
         ":generate_jlink_script\n"
+        "if not defined JLINK_DEVICE (\n"
+        f"    echo [ERROR] Unknown J-Link target. See {flash.url} 1>&2\n"
+        "    exit /b 1\n"
+        ")\n"
         "call :find_elf || exit /b 1\n"
-        'if "%JLINK_IS_NBU%"=="1" (\n'
-        "    call :ensure_bin || exit /b 1\n"
-        ") else (\n"
-        '    set "FW_FILE=%ELF_FILE%"\n'
-        ")\n"
         'set "JLINK_SCRIPT=%SCRIPT_DIR%\\flash.jlink"\n'
-        'if "%JLINK_IS_NBU%"=="1" (\n'
-        "    (\n"
-        "        echo r\n"
-        "        echo h\n"
-        "        echo erase 0x48800000 0x4887FFFF\n"
-        '        echo loadbin "%FW_FILE%" 0x48800000\n'
-        "        echo r\n"
-        "        echo g\n"
-        "        echo q\n"
-        '    ) > "%JLINK_SCRIPT%"\n'
-        ") else (\n"
-        "    (\n"
-        "        echo r\n"
-        "        echo h\n"
-        "        echo erase\n"
-        '        echo loadfile "%FW_FILE%"\n'
-        "        echo r\n"
-        "        echo g\n"
-        "        echo q\n"
-        '    ) > "%JLINK_SCRIPT%"\n'
-        ")\n"
+        "(\n"
+        "    echo r\n"
+        "    echo h\n"
+        '    echo loadfile "%ELF_FILE%"\n'
+        "    echo r\n"
+        "    echo g\n"
+        "    echo q\n"
+        ') > "%JLINK_SCRIPT%"\n'
         "goto :eof\n\n"
         ":do_size\n"
         "call :find_elf || exit /b 1\n"
@@ -3753,19 +3911,22 @@ def write_help_md(
     export_type: str,
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
+    flash: Optional[_FlashHelp] = None,
 ) -> None:
     """Generate help.md alongside help.bat/help.sh with copy-ready fenced code blocks."""
     assert sdk.mcuxsdk_dir is not None
-    is_nbu = (ex.core_id == "cm33_core1") or ("nbu" in ex.name.lower())
-    is_w72_kw47 = any(k in board.lower() for k in ("mcxw72", "kw47"))
-    device_id = detect_board_device_id(sdk, board)
+    flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
+    device_id = flash.device
     art = detect_artifact_names(out_dir, ex, export_type)
+    helper = "help.bat" if IS_WINDOWS else "./help.sh"
+    flash_commands = f"{helper} --jlink\n{helper} --flash\n" if device_id else ""
     default_jobs = max(1, jobs)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     core_disp = ex.core_id if ex.core_id else "single-core"
     core_flag = f" -- -Dcore_id={ex.core_id}" if ex.core_id else ""
     core_flag_gui = f" -Dcore_id={ex.core_id}" if ex.core_id else ""
-    jlink_disp_cmd, _ = _resolve_jlink_cmd_spec(jlink_path, for_windows=(IS_WINDOWS or is_wsl()))
+    win_jlink = IS_WINDOWS or (is_wsl() and (not flash.executable or flash.executable.suffix.lower() == ".exe"))
+    jlink_disp_cmd, _ = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=win_jlink)
 
     if IS_WINDOWS:
         win_sdk_path = wsl_to_win_path(sdk.path, "\\")
@@ -3842,8 +4003,7 @@ def write_help_md(
             "```bat\n"
             "help.bat --bin\n"
             "help.bat --size\n"
-            "help.bat --jlink\n"
-            "help.bat --flash\n"
+            f"{flash_commands}"
             "```\n\n"
             "手动指令：\n\n"
             "```bat\n"
@@ -3861,7 +4021,7 @@ def write_help_md(
             ""
             if export_type == "standalone"
             else (
-                "\n### 方式 C — Windows `west flash`\n\n"
+                "\n### 方式 B — Windows `west flash`\n\n"
                 "```bat\n"
                 f'cd /d "{win_mcuxsdk_dir}" && python -m west flash -d "{win_out_dir}\\build_debug"\n'
                 "```\n"
@@ -3875,7 +4035,6 @@ def write_help_md(
             f'cd /d "{win_mcuxsdk_dir}" && python -m west build -b {board} {ex.rel_path} --toolchain iar -t guiproject{core_flag_gui} --pristine\n'
             "```\n"
         )
-        bin_hint_cmd = "help.bat --bin"
     else:
         linux_hex = f"{art['linux_art_dir']}/{art['elf_name'][:-4]}.hex"
         linux_srec = f"{art['linux_art_dir']}/{art['srec_name']}"
@@ -3938,8 +4097,7 @@ def write_help_md(
             "```bash\n"
             "./help.sh --bin\n"
             "./help.sh --size\n"
-            "./help.sh --jlink\n"
-            "./help.sh --flash\n"
+            f"{flash_commands}"
             "```\n\n"
             "手动指令：\n\n"
             "```bash\n"
@@ -3957,7 +4115,7 @@ def write_help_md(
             ""
             if export_type == "standalone"
             else (
-                "\n### 方式 C — WSL2 `west flash`（调试器接入 WSL2 后可用）\n\n"
+                "\n### 方式 B — WSL2 `west flash`（调试器接入 WSL2 后可用）\n\n"
                 "```bash\n"
                 f'cd "{sdk.mcuxsdk_dir}" && west flash -d "{out_dir}/build_debug"\n'
                 "```\n"
@@ -3971,70 +4129,25 @@ def write_help_md(
             f'cd "{sdk.mcuxsdk_dir}" && west build -b {board} {ex.rel_path} --toolchain iar -t guiproject{core_flag_gui} --pristine\n'
             "```\n"
         )
-        bin_hint_cmd = "./help.sh --bin"
 
-    if is_nbu and is_w72_kw47:
+    if device_id:
         flash_section = (
-            "## 4. NBU 射频核 (`cm33_core1`) Windows 端擦除与烧录\n\n"
-            "### 方式 A — Windows `blhost.exe`（ROM ISP 模式，推荐）\n\n"
-            "按住开发板 ISP 按键上电（FRDM-MCXW72: `SW3`，KW47-EVK/LOC: `SW4`），确认设备管理器 COM 口号：\n\n"
-            "```bat\n"
-            "blhost.exe -p COMx get-property 1\n"
-            "blhost.exe -p COMx flash-erase-all 2\n"
-            f'blhost.exe -p COMx write-memory 0x48800000 "{art["win_bin"]}"\n'
-            "blhost.exe -p COMx reset\n"
-            "```\n\n"
-            "若芯片处于 OEM Closed 安全生命周期，打包签名 `.sb3` 后改用：\n\n"
-            "```bat\n"
-            f'blhost.exe -p COMx receive-sb-file "{art["win_art_dir"]}\\nbu_signed.sb3"\n'
-            "```\n\n"
-            "### 方式 B — Windows `JLink.exe` SWD 命令行（OEM Open 态）\n\n"
-            "```bat\n"
+            f"## 4. J-Link 烧录（目标设备 `{device_id}`）\n\n"
+            "### 方式 A — J-Link SWD\n\n"
+            f"```{'bat' if win_jlink else 'bash'}\n"
             f"{jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
             "```\n\n"
-            "在 `J-Link>` 交互提示符中依次输入：\n\n"
+            "在 `J-Link>` 交互提示符中依次输入以下命令。\n\n"
             "```text\n"
-            "h\n"
-            "erase 0x48800000 0x4887FFFF\n"
-            f'loadbin "{art["win_bin"]}" 0x48800000\n'
-            "r\n"
-            "g\n"
-            "q\n"
-            "```\n"
-        )
-    else:
-        flash_section = (
-            f"## 4. Windows 端擦除与烧录（目标设备: `{device_id}`）\n\n"
-            "### 方式 A — Windows `JLink.exe` SWD 命令行\n\n"
-            "```bat\n"
-            f"{jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1\n"
-            "```\n\n"
-            "在 `J-Link>` 交互提示符中依次输入：\n\n"
-            "```text\n"
-            "h\n"
-            "erase\n"
-            f'loadfile "{art["win_elf"]}"\n'
-            "r\n"
-            "g\n"
-            "q\n"
-            "```\n\n"
-            f'如需烧录 `.bin`，先执行 `{bin_hint_cmd}` 后将 `loadfile` 行替换为 `loadbin "{art["win_bin"]}" 0x0`。\n\n'
-            "### 方式 B — Windows `blhost.exe`（ROM ISP 模式）\n\n"
-            "```bat\n"
-            "blhost.exe -p COMx get-property 1\n"
-            "blhost.exe -p COMx flash-erase-all 0\n"
-            f'blhost.exe -p COMx write-memory 0x0 "{art["win_bin"]}"\n'
-            "blhost.exe -p COMx reset\n"
+            "r\nh\n"
+            f'loadfile "{art["win_elf"] if win_jlink else art["linux_elf"]}"\n'
+            "r\ng\nq\n"
             "```\n"
             f"{west_flash_md}"
         )
-
-    nbu_note = ""
-    if is_w72_kw47 and not is_nbu:
-        nbu_note = (
-            "\n> **无线例程提醒 (MCX W72 / KW47)**：运行 BLE / 802.15.4 例程前，"
-            "请确保芯片 NBU 核 (`0x48800000`) 已烧录与当前 SDK 版本匹配的 NBU 固件。\n"
-        )
+    else:
+        flash_section = "## 4. 烧录\n\n未确认 J-Link 目标，已停用 `--jlink` 和 `--flash`。\n"
+    flash_section += "\n" + "\n".join(f"- {line}" for line in flash.notes) + "\n"
 
     md_content = (
         f"# MCX-CLI 导出工程使用说明 (`{ex.name}`)\n\n"
@@ -4042,8 +4155,7 @@ def write_help_md(
         f"{info_table}\n\n"
         f"{env_section}\n"
         f"{tools_section}\n"
-        f"{flash_section}"
-        f"{nbu_note}\n"
+        f"{flash_section}\n"
         f"{ide_section}"
     )
     (out_dir / "help.md").write_text(md_content, encoding="utf-8")
@@ -4058,11 +4170,10 @@ def write_help_script(
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
 ) -> None:
-    if IS_WINDOWS:
-        write_help_bat(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
-    else:
-        write_help_sh(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
-    write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path)
+    flash = _flash_help(out_dir, sdk, board, ex, jlink_path)
+    writer = write_help_bat if IS_WINDOWS else write_help_sh
+    writer(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path, flash=flash)
+    write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path, flash=flash)
 
 
 def write_default_gitignore(out_dir: Path) -> None:
