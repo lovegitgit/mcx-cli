@@ -3380,8 +3380,8 @@ def write_help_sh(
   方式 B — WSL2 west flash (调试器接入 WSL2 后可用):
      cd "{sdk.mcuxsdk_dir}" && west flash -d "{out_dir}/build_debug\""""
 
-        flash_commands = """    ./help.sh --jlink    # 生成 flash.jlink 并显示调用命令
-    ./help.sh --flash    # 使用 J-Link 烧录当前 ELF"""
+        flash_commands = """    ./help.sh --jlink [--sn <SN>|--reset-sn]  # 生成 flash.jlink 并显示调用命令
+    ./help.sh --flash [--sn <SN>|--reset-sn]  # 烧录当前 ELF (首次成功后自动保存序列号到 .jlink_sn)"""
         flash_section = f"""[5] {"WSL2 -> Windows JLink.exe" if wsl_env else "Linux JLinkExe"} 烧录指令 (目标设备: {device_id}):
   方式 A — J-Link SWD 命令行 (一键生成脚本: ./help.sh --jlink | 一键烧录: ./help.sh --flash):
      {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
@@ -3407,10 +3407,89 @@ DEFAULT_ELF="{art['linux_elf']}"
 DEFAULT_BIN="{art['linux_bin']}"
 JLINK_DEVICE="{device_id}"
 CONFIG_JLINK_PATH={config_jlink_escaped}
+JLINK_SN_FILE="$SCRIPT_DIR/.jlink_sn"
+ENV_JLINK_SN="${{JLINK_SN:-}}"
+JLINK_SN=""
+EXPLICIT_SN=0
+RESET_SN=0
+SN_FROM_FILE=0
 
 is_wsl() {{
   [ -n "${{WSL_DISTRO_NAME:-}}" ] && return 0
   grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null
+}}
+
+parse_jlink_sn_args() {{
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --sn)
+        if [ $# -lt 2 ] || [ -z "${{2:-}}" ]; then
+          echo "[错误] --sn 需要指定 J-Link 序列号" >&2
+          exit 1
+        fi
+        JLINK_SN="$2"
+        EXPLICIT_SN=1
+        shift 2
+        ;;
+      --sn=*)
+        JLINK_SN="${{1#--sn=}}"
+        if [ -z "$JLINK_SN" ]; then
+          echo "[错误] --sn= 需要指定 J-Link 序列号" >&2
+          exit 1
+        fi
+        EXPLICIT_SN=1
+        shift
+        ;;
+      --reset-sn)
+        RESET_SN=1
+        rm -f "$JLINK_SN_FILE"
+        shift
+        ;;
+      *)
+        echo "[错误] 未知参数: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+}}
+
+load_jlink_sn() {{
+  if [ -n "$JLINK_SN" ]; then
+    return 0
+  fi
+  if [ "$RESET_SN" -eq 0 ] && [ -n "$ENV_JLINK_SN" ]; then
+    JLINK_SN="$ENV_JLINK_SN"
+    return 0
+  fi
+  if [ "$RESET_SN" -eq 0 ] && [ -f "$JLINK_SN_FILE" ]; then
+    JLINK_SN="$(tr -d '[:space:]' < "$JLINK_SN_FILE" 2>/dev/null || true)"
+    if [ -n "$JLINK_SN" ]; then
+      SN_FROM_FILE=1
+    fi
+  fi
+}}
+
+save_jlink_sn() {{
+  local sn="$1"
+  [ -n "$sn" ] || return 0
+  local prev=""
+  if [ -f "$JLINK_SN_FILE" ]; then
+    prev="$(tr -d '[:space:]' < "$JLINK_SN_FILE" 2>/dev/null || true)"
+  fi
+  if [ "$prev" != "$sn" ]; then
+    printf '%s\n' "$sn" > "$JLINK_SN_FILE"
+    echo ">>> 已保存 J-Link 序列号到 $JLINK_SN_FILE: $sn (下次将自动使用 -SelectEmuBySN $sn)"
+  fi
+}}
+
+build_jlink_cmd_args() {{
+  JLINK_EXEC_ARGS=(-device "$JLINK_DEVICE" -if SWD -speed 4000 -autoconnect 1)
+  JLINK_DISP_EXTRA="-NoGui 1"
+  if [ -n "$JLINK_SN" ]; then
+    JLINK_EXEC_ARGS+=(-SelectEmuBySN "$JLINK_SN" -NoGui 1)
+    JLINK_DISP_EXTRA="-SelectEmuBySN $JLINK_SN -NoGui 1"
+  fi
+  JLINK_EXEC_ARGS+=(-ExitOnError 1 -CommandFile "$JLINK_CMD_FILE_ARG")
 }}
 
 find_elf() {{
@@ -3511,9 +3590,19 @@ case "${{1:-}}" in
     exit 0
     ;;
   --jlink|-j)
+    shift
+    parse_jlink_sn_args "$@"
+    load_jlink_sn
     resolve_jlink
     generate_jlink_script
+    if [ "$EXPLICIT_SN" -eq 1 ] && [ -n "$JLINK_SN" ]; then
+      save_jlink_sn "$JLINK_SN"
+    fi
+    build_jlink_cmd_args
     echo ">>> 已生成 J-Link 烧录脚本: $JLINK_SCRIPT"
+    if [ -n "$JLINK_SN" ]; then
+      echo ">>> 已绑定 J-Link S/N: $JLINK_SN (配置文件: $JLINK_SN_FILE)"
+    fi
     if is_wsl; then
       echo ">>> 运行环境: WSL2 (跨系统调用 Windows $JLINK_SHORT)"
     else
@@ -3522,12 +3611,15 @@ case "${{1:-}}" in
     echo "--- 脚本内容 ($JLINK_SCRIPT) ---"
     cat "$JLINK_SCRIPT"
     echo "--- 调用指令 ---"
-    echo "$JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\""
+    echo "$JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 $JLINK_DISP_EXTRA -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\""
     echo ""
-    echo "提示: 可直接运行 ./help.sh --flash 一键执行烧录。"
+    echo "提示: 可直接运行 ./help.sh --flash 一键执行烧录 (可用 --sn <SN> 指定或 --reset-sn 清除绑定)。"
     exit 0
     ;;
   --flash|-f)
+    shift
+    parse_jlink_sn_args "$@"
+    load_jlink_sn
     resolve_jlink
     generate_jlink_script
     if [ -z "$JLINK_BIN" ] && is_wsl; then
@@ -3538,21 +3630,48 @@ case "${{1:-}}" in
         fi
       done
     fi
+    build_jlink_cmd_args
     if [ -z "$JLINK_BIN" ]; then
       echo "[错误] 未找到可用的 $JLINK_SHORT。" >&2
       echo "  可通过以下任一方式配置后重试:" >&2
       echo "    1) mcx-cli init --jlink-path \\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\"" >&2
       echo "    2) JLINK_EXE=\\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\" ./help.sh --flash" >&2
-      echo "    3) 手动运行: $JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\"" >&2
+      echo "    3) 手动运行: $JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 $JLINK_DISP_EXTRA -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\"" >&2
       exit 1
     fi
     if [ ! -e "$JLINK_BIN" ] && ! command -v "$JLINK_BIN" >/dev/null 2>&1; then
       echo "[错误] 配置的 J-Link 路径不存在: $JLINK_BIN" >&2
       exit 1
     fi
-    echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE ..."
-    "$JLINK_BIN" -device "$JLINK_DEVICE" -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "$JLINK_CMD_FILE_ARG"
-    exit 0
+    if [ -n "$JLINK_SN" ]; then
+      echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE (S/N: $JLINK_SN) ..."
+    else
+      echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE ..."
+    fi
+    TMP_JLINK_LOG="$(mktemp)"
+    set +e
+    "$JLINK_BIN" "${{JLINK_EXEC_ARGS[@]}}" 2>&1 | tee "$TMP_JLINK_LOG"
+    JLINK_RC=${{PIPESTATUS[0]}}
+    set -e
+    if [ "$JLINK_RC" -ne 0 ] && [ "$SN_FROM_FILE" -eq 1 ] && ! tr -d '\\r' < "$TMP_JLINK_LOG" | grep -qiE 'Connecting to J-Link via USB\\.\\.\\.O\\.K\\.|Firmware:'; then
+      echo "[警告] 未找到已绑定的 J-Link (S/N: $JLINK_SN)，回退为自动选择新的 J-Link 重试烧录..." >&2
+      JLINK_SN=""
+      SN_FROM_FILE=0
+      build_jlink_cmd_args
+      set +e
+      "$JLINK_BIN" "${{JLINK_EXEC_ARGS[@]}}" 2>&1 | tee "$TMP_JLINK_LOG"
+      JLINK_RC=${{PIPESTATUS[0]}}
+      set -e
+    fi
+    if [ "$JLINK_RC" -eq 0 ]; then
+      DETECTED_SN="$(tr -d '\\r' < "$TMP_JLINK_LOG" | sed -nE 's/.*(S\\/N|Serial [Nn]umber)[[:space:]]*:[[:space:]]*([0-9]+).*/\\2/p' | tail -n 1 || true)"
+      FINAL_SN="${{DETECTED_SN:-$JLINK_SN}}"
+      if [ -n "$FINAL_SN" ]; then
+        save_jlink_sn "$FINAL_SN"
+      fi
+    fi
+    rm -f "$TMP_JLINK_LOG"
+    exit "$JLINK_RC"
     ;;
 esac
 
@@ -3679,8 +3798,8 @@ def write_help_bat(
   方式 B — Windows west flash:
      cd /d "{win_mcuxsdk_dir}" && python -m west flash -d "{win_out_dir}\\build_debug\""""
 
-        flash_commands = """    help.bat --jlink    # 生成 flash.jlink 并显示调用命令
-    help.bat --flash    # 使用 J-Link 烧录当前 ELF"""
+        flash_commands = """    help.bat --jlink [--sn <SN>|--reset-sn]  # 生成 flash.jlink 并显示调用命令
+    help.bat --flash [--sn <SN>|--reset-sn]  # 烧录当前 ELF (首次成功后自动保存序列号到 .jlink_sn)"""
         flash_section = f"""[5] Windows 端烧录指令 (目标设备: {device_id}):
   方式 A — Windows JLink.exe SWD 命令行 (一键生成脚本: help.bat --jlink | 一键烧录: help.bat --flash):
      {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
@@ -3764,7 +3883,13 @@ def write_help_bat(
         f'set "DEFAULT_ELF={art["win_elf"]}"\n'
         f'set "DEFAULT_BIN={art["win_bin"]}"\n'
         f'set "JLINK_DEVICE={device_id}"\n'
-        f'set "CONFIG_JLINK_PATH={config_jlink_win}"\n\n'
+        f'set "CONFIG_JLINK_PATH={config_jlink_win}"\n'
+        'set "JLINK_SN_FILE=%SCRIPT_DIR%\\.jlink_sn"\n'
+        'set "ENV_JLINK_SN=%JLINK_SN%"\n'
+        'set "JLINK_SN="\n'
+        'set "EXPLICIT_SN=0"\n'
+        'set "RESET_SN=0"\n'
+        'set "SN_FROM_FILE=0"\n\n'
         'if /i "%~1"=="--size" goto :do_size\n'
         'if /i "%~1"=="-s" goto :do_size\n'
         'if /i "%~1"=="--bin" goto :do_bin\n'
@@ -3811,6 +3936,69 @@ def write_help_bat(
         ":resolve_jlink_show_custom\n"
         'set "JLINK_SHOW="%JLINK_BIN%""\n'
         "goto :eof\n\n"
+        ":parse_jlink_sn_args\n"
+        'if "%~1"=="" goto :eof\n'
+        'if /i "%~1"=="--sn" (\n'
+        '    if "%~2"=="" (\n'
+        "        echo [ERROR] --sn requires a J-Link serial number. 1>&2\n"
+        "        exit /b 1\n"
+        "    )\n"
+        '    set "JLINK_SN=%~2"\n'
+        '    set "EXPLICIT_SN=1"\n'
+        "    shift\n"
+        "    shift\n"
+        "    goto :parse_jlink_sn_args\n"
+        ")\n"
+        'if /i "%~1"=="--reset-sn" (\n'
+        '    set "RESET_SN=1"\n'
+        '    if exist "%JLINK_SN_FILE%" del /f /q "%JLINK_SN_FILE%" >nul 2>&1\n'
+        "    shift\n"
+        "    goto :parse_jlink_sn_args\n"
+        ")\n"
+        "echo [ERROR] Unknown argument: %~1 1>&2\n"
+        "exit /b 1\n\n"
+        ":load_jlink_sn\n"
+        'if not "%JLINK_SN%"=="" goto :build_jlink_sn_args\n'
+        'if "%RESET_SN%"=="0" if not "%ENV_JLINK_SN%"=="" (\n'
+        '    set "JLINK_SN=%ENV_JLINK_SN%"\n'
+        "    goto :build_jlink_sn_args\n"
+        ")\n"
+        'if "%RESET_SN%"=="0" if exist "%JLINK_SN_FILE%" (\n'
+        '    for /f "usebackq tokens=1" %%S in ("%JLINK_SN_FILE%") do set "JLINK_SN=%%S"\n'
+        ")\n"
+        'if "%RESET_SN%"=="0" if not "%JLINK_SN%"=="" set "SN_FROM_FILE=1"\n'
+        ":build_jlink_sn_args\n"
+        'set "JLINK_EXEC_SN_ARGS="\n'
+        'set "JLINK_DISP_SN_ARGS=-NoGui 1"\n'
+        'if not "%JLINK_SN%"=="" (\n'
+        '    set "JLINK_EXEC_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
+        '    set "JLINK_DISP_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
+        ")\n"
+        "goto :eof\n\n"
+        ":save_jlink_sn\n"
+        'if "%~1"=="" goto :eof\n'
+        'set "PREV_SN="\n'
+        'if exist "%JLINK_SN_FILE%" (\n'
+        '    for /f "usebackq tokens=1" %%S in ("%JLINK_SN_FILE%") do set "PREV_SN=%%S"\n'
+        ")\n"
+        'if "%PREV_SN%"=="%~1" goto :eof\n'
+        '> "%JLINK_SN_FILE%" echo %~1\n'
+        'echo ^>^>^> Saved J-Link S/N to %JLINK_SN_FILE%: %~1 ^(next flash will use -SelectEmuBySN %~1^)\n'
+        "goto :eof\n\n"
+        ":save_jlink_after_flash\n"
+        'set "FINAL_SN=%DETECTED_SN%"\n'
+        'if "%FINAL_SN%"=="" set "FINAL_SN=%JLINK_SN%"\n'
+        'if not "%FINAL_SN%"=="" call :save_jlink_sn "%FINAL_SN%"\n'
+        "goto :eof\n\n"
+        ":fallback_retry_flash\n"
+        'echo [WARN] Saved J-Link ^(S/N: %JLINK_SN%^) not found, falling back to auto-select a new J-Link... 1>&2\n'
+        'set "JLINK_SN="\n'
+        'set "SN_FROM_FILE=0"\n'
+        'set "JLINK_EXEC_SN_ARGS="\n'
+        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" > "%JLINK_LOG%" 2>&1\n'
+        'set "JLINK_RC=%errorlevel%"\n'
+        'type "%JLINK_LOG%"\n'
+        "goto :eof\n\n"
         ":generate_jlink_script\n"
         "if not defined JLINK_DEVICE (\n"
         f"    echo [ERROR] Unknown J-Link target. See {flash.url} 1>&2\n"
@@ -3847,17 +4035,25 @@ def write_help_bat(
         'for %%F in ("%OUT_BIN%") do echo ^>^>^> Generated BIN: %OUT_BIN% ^(%%~zF bytes^)\n'
         "exit /b 0\n\n"
         ":do_jlink\n"
+        "shift\n"
+        "call :parse_jlink_sn_args %1 %2 %3 %4 || exit /b 1\n"
+        "call :load_jlink_sn\n"
         "call :resolve_jlink\n"
         "call :generate_jlink_script || exit /b 1\n"
+        'if "%EXPLICIT_SN%"=="1" if not "%JLINK_SN%"=="" call :save_jlink_sn "%JLINK_SN%"\n'
         'echo ^>^>^> Generated J-Link script: %JLINK_SCRIPT%\n'
+        'if not "%JLINK_SN%"=="" echo ^>^>^> Bound J-Link S/N: %JLINK_SN%\n'
         "echo --- Script Content ---\n"
         'type "%JLINK_SCRIPT%"\n'
         "echo --- Command ---\n"
-        'echo %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
+        'echo %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_DISP_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
         "echo.\n"
-        'echo Tip: Run "help.bat --flash" to flash directly.\n'
+        'echo Tip: Run "help.bat --flash" to flash directly ^(use --sn ^<SN^> or --reset-sn to change probe^).\n'
         "exit /b 0\n\n"
         ":do_flash\n"
+        "shift\n"
+        "call :parse_jlink_sn_args %1 %2 %3 %4 || exit /b 1\n"
+        "call :load_jlink_sn\n"
         "call :resolve_jlink\n"
         "call :generate_jlink_script || exit /b 1\n"
         'if "%JLINK_BIN%"=="" (\n'
@@ -3878,16 +4074,35 @@ def write_help_bat(
         'if "%JLINK_BIN%"=="" (\n'
         "    echo [ERROR] JLink.exe not found. 1>&2\n"
         '    echo   Please configure via: mcx-cli init --jlink-path "C:\\Program Files\\SEGGER\\JLink\\JLink.exe" 1>&2\n'
-        '    echo   Or run manually: %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" 1>&2\n'
+        '    echo   Or run manually: %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_DISP_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" 1>&2\n'
         "    exit /b 1\n"
         ")\n"
         'if not exist "%JLINK_BIN%" (\n'
         "    echo [ERROR] Configured J-Link path not found: %JLINK_BIN% 1>&2\n"
         "    exit /b 1\n"
         ")\n"
-        'echo ^>^>^> Flashing %JLINK_DEVICE% using "%JLINK_BIN%" ...\n'
-        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
-        "exit /b %errorlevel%\n\n"
+        'if not "%JLINK_SN%"=="" (\n'
+        '    echo ^>^>^> Flashing %JLINK_DEVICE% ^(S/N: %JLINK_SN%^) using "%JLINK_BIN%" ...\n'
+        ") else (\n"
+        '    echo ^>^>^> Flashing %JLINK_DEVICE% using "%JLINK_BIN%" ...\n'
+        ")\n"
+        'set "JLINK_LOG=%TEMP%\\mcx_jlink_%RANDOM%_%RANDOM%.log"\n'
+        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_EXEC_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" > "%JLINK_LOG%" 2>&1\n'
+        'set "JLINK_RC=%errorlevel%"\n'
+        'type "%JLINK_LOG%"\n'
+        'if not "%JLINK_RC%"=="0" if "%SN_FROM_FILE%"=="1" (\n'
+        '    findstr /i /c:"Firmware:" /c:"Connecting to J-Link via USB...O.K." "%JLINK_LOG%" >nul 2>&1\n'
+        '    if errorlevel 1 call :fallback_retry_flash\n'
+        ")\n"
+        'if "%JLINK_RC%"=="0" (\n'
+        '    set "DETECTED_SN="\n'
+        '    for /f "tokens=2 delims=:" %%A in (\'findstr /r /c:"S/N: *[0-9]" /c:"Serial [Nn]umber: *[0-9]" "%JLINK_LOG%"\') do (\n'
+        '        for /f "tokens=1" %%B in ("%%A") do set "DETECTED_SN=%%B"\n'
+        "    )\n"
+        "    call :save_jlink_after_flash\n"
+        ")\n"
+        'if exist "%JLINK_LOG%" del /f /q "%JLINK_LOG%" >nul 2>&1\n'
+        "exit /b %JLINK_RC%\n\n"
         ":show_help\n"
         "where python >nul 2>&1\n"
         "if not errorlevel 1 (\n"
@@ -4201,6 +4416,7 @@ def write_default_gitignore(out_dir: Path) -> None:
             "/build_log.txt",
             "/linker.ld",
             "/flash.jlink",
+            "/.jlink_sn",
             "/.mcx_cli_standalone_build/",
             "",
             "# Root-level compiled & firmware outputs (never ignore SDK subdirs or prebuilt *.a libraries)",
