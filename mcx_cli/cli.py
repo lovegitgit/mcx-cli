@@ -4293,7 +4293,8 @@ def init_git_repo(
         print("[信息] 工作区无待提交文件，已完成 git init。")
         return
 
-    commit_msg = f"chore: initial export {ex.name} ({board}, {export_type}) from {sdk.name}"
+    sdk_desc = f"{sdk.name} ({sdk.version})" if sdk.version else sdk.name
+    commit_msg = f"chore: initial export {ex.name} ({board}, {export_type}) from {sdk_desc}"
     res = _run_git(["commit", "-m", commit_msg])
     if res.returncode != 0:
         _warn_fail("git commit", res)
