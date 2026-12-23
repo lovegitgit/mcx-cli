@@ -4397,56 +4397,60 @@ def write_default_gitignore(out_dir: Path) -> None:
     rules = "\n".join(
         [
             marker,
-            "# Build directories & CMake/Ninja artifacts (root-anchored to avoid matching SDK source subdirs)",
+            "# Root-anchored build directories & top-level generated files",
             "/build/",
             "/build_*/",
             "/debug/",
             "/release/",
             "/flexspi_nor_debug/",
             "/flexspi_nor_release/",
-            "/CMakeFiles/",
-            "/CMakeCache.txt",
-            "/cmake_install.cmake",
             "/Makefile",
-            "/build.ninja",
-            "/rules.ninja",
-            "/.ninja_deps",
-            "/.ninja_log",
-            "/compile_commands.json",
-            "/build_log.txt",
             "/linker.ld",
-            "/flash.jlink",
-            "/.jlink_sn",
             "/.mcx_cli_standalone_build/",
             "",
-            "# Root-level compiled & firmware outputs (never ignore SDK subdirs or prebuilt *.a libraries)",
-            "/*.o",
-            "/*.obj",
-            "/*.d",
-            "/*.elf",
-            "/*.axf",
-            "/*.bin",
-            "/*.hex",
-            "/*.srec",
-            "/*.s19",
-            "/*.map",
-            "/*.lst",
-            "/*.lss",
-            "/*.dmp",
-            "/*.su",
-            "/*.cyclo",
+            "# Unambiguous CMake / Ninja / J-Link build artifacts (any depth)",
+            "CMakeFiles/",
+            "CMakeCache.txt",
+            "cmake_install.cmake",
+            "build.ninja",
+            "rules.ninja",
+            ".ninja_deps",
+            ".ninja_log",
+            "compile_commands.json",
+            "build_log.txt",
+            "flash.jlink",
+            ".jlink_sn",
+            "",
+            "# Compiled intermediates & firmware outputs (any depth; never ignore prebuilt *.a libraries)",
+            "*.o",
+            "*.obj",
+            "*.d",
+            "*.su",
+            "*.cyclo",
+            "*.elf",
+            "*.axf",
+            "*.bin",
+            "*.hex",
+            "*.srec",
+            "*.s19",
+            "*.map",
+            "*.lst",
+            "*.lss",
+            "*.dmp",
             "",
         ]
     )
     gitignore_path = out_dir / ".gitignore"
     if gitignore_path.is_file():
-        existing = gitignore_path.read_text(encoding="utf-8", errors="ignore")
+        existing = gitignore_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
         if marker in existing:
             return
         sep = "" if (not existing or existing.endswith("\n")) else "\n"
-        gitignore_path.write_text(f"{existing}{sep}\n{rules}", encoding="utf-8")
+        content = f"{existing}{sep}\n{rules}"
     else:
-        gitignore_path.write_text(rules, encoding="utf-8")
+        content = rules
+    with gitignore_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
 
 
 def init_git_repo(
