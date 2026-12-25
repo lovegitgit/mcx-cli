@@ -5020,6 +5020,50 @@ def run_wizard(
         print("已退出 mcx-cli。")
         return 0
 
+    return _execute_export_with_summary(plan, cfg)
+
+
+def _quote_cli_arg(val: str) -> str:
+    if IS_WINDOWS:
+        if not val or any(ch in val for ch in (" ", "\t", '"', "&", "|", "(", ")")):
+            escaped = val.replace('"', '\\"')
+            return f'"{escaped}"'
+        return val
+    return shlex.quote(val)
+
+
+def format_export_command(plan: ExportPlan) -> str:
+    """Format a copy-ready one-click `mcx-cli export` command for the given plan."""
+    parts = [
+        "mcx-cli",
+        "export",
+        "--sdk",
+        _quote_cli_arg(str(plan.sdk.path)),
+        "--board",
+        _quote_cli_arg(plan.board),
+        "--example",
+        _quote_cli_arg(plan.example.rel_path),
+    ]
+    if plan.example.core_id:
+        parts.extend(["--core", _quote_cli_arg(plan.example.core_id)])
+    parts.extend(
+        [
+            "--type",
+            _quote_cli_arg(plan.export_type),
+            "--out",
+            _quote_cli_arg(str(plan.out_dir)),
+            "-j",
+            str(max(1, plan.jobs)),
+        ]
+    )
+    return " ".join(parts)
+
+
+def _execute_export_with_summary(plan: ExportPlan, cfg: AppConfig) -> int:
+    one_click_cmd = format_export_command(plan)
+    print("\n>>> 一键导出指令:")
+    print(f"  {one_click_cmd}\n")
+
     ok = execute_export(plan, jlink_path=cfg.jlink_path)
     if not ok:
         return 1
@@ -5048,8 +5092,112 @@ def run_wizard(
             print("  (也可直接运行 help.bat --bin / help.bat --size，脚本会自动探测并临时注入)")
     print(f"\n快捷进入并查看编译/烧录说明:")
     print(f"  {help_cmd}")
+    print("\n一键导出指令 (可直接复制复现):")
+    print(f"  {one_click_cmd}")
     print("=" * 72)
     return 0
+
+
+def run_export(
+    board: str,
+    example: str,
+    sdk_arg: Optional[str] = None,
+    core_id: Optional[str] = None,
+    export_type: str = "standalone",
+    out_dir_arg: Optional[str] = None,
+    jobs: Optional[int] = None,
+    refresh: bool = False,
+    force: bool = False,
+    cfg: Optional[AppConfig] = None,
+) -> int:
+    """Non-interactive one-click export matching TUI selections."""
+    cfg = cfg or load_config()
+    eff_jobs = jobs if jobs is not None else cfg.default_jobs
+    if eff_jobs < 1:
+        print(f"[错误] 无效的并行线程数: {eff_jobs} (必须 >= 1)")
+        return 1
+
+    sdks = discover_sdks(cfg)
+    chosen_sdk: Optional[SdkInfo] = None
+
+    def _res_key(p: Path) -> str:
+        try:
+            return str(p.resolve())
+        except OSError:
+            return str(p)
+
+    if sdk_arg:
+        norm_sdk = normalize_user_path(sdk_arg)
+        norm_key = _res_key(norm_sdk)
+        chosen_sdk = (
+            next((s for s in sdks if _res_key(s.path) == norm_key), None)
+            or next((s for s in sdks if s.name == sdk_arg), None)
+            or next((s for s in sdks if s.name.lower() == sdk_arg.lower()), None)
+        )
+        if chosen_sdk is None and norm_sdk.is_dir():
+            direct_sdks = discover_sdks(AppConfig(sdk_search_paths=[norm_sdk], default_sdk=norm_sdk))
+            if direct_sdks:
+                chosen_sdk = direct_sdks[0]
+        if chosen_sdk is None:
+            print(f"[错误] 未找到匹配的 SDK: {sdk_arg}")
+            return 1
+    else:
+        if not sdks:
+            print("[错误] 未发现任何可用 SDK，请先运行 mcx-cli init 或通过 --sdk 指定路径。")
+            return 1
+        chosen_sdk = next((s for s in sdks if s.is_default), None) or sdks[0]
+
+    chosen_board = (
+        next((b for b in chosen_sdk.boards if b == board), None)
+        or next((b for b in chosen_sdk.boards if b.lower() == board.lower()), None)
+    )
+    if chosen_board is None:
+        print(f"[错误] SDK {chosen_sdk.name} 不支持 Board '{board}'。")
+        return 1
+
+    ex_list = scan_examples_for_board(chosen_sdk, chosen_board, force_refresh=refresh)
+    candidates = [e for e in ex_list if not core_id or e.core_id.lower() == core_id.lower()]
+
+    matches = (
+        [e for e in candidates if e.rel_path == example]
+        or [e for e in candidates if e.rel_path.lower() == example.lower()]
+        or [e for e in candidates if e.name == example]
+        or [e for e in candidates if e.name.lower() == example.lower()]
+    )
+    if not matches:
+        core_hint = f" (core={core_id})" if core_id else ""
+        print(f"[错误] 在 {chosen_sdk.name} ({chosen_board}) 中未找到 Example '{example}'{core_hint}。")
+        return 1
+    if len(matches) > 1:
+        print(f"[错误] 匹配到多个 Example，请通过 --core 或完整路径精确指定:")
+        for m in matches:
+            print(f"  - {m.name} | core={m.core_id or 'single-core'} | {m.rel_path}")
+        return 1
+
+    chosen_ex = matches[0]
+    out_dir = (
+        normalize_user_path(out_dir_arg).resolve()
+        if out_dir_arg
+        else default_export_dir(chosen_board, chosen_ex, export_type).resolve()
+    )
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            print(f"[错误] '{out_dir}' 已存在且不是目录，请修改 --out 路径。")
+            return 1
+        if any(out_dir.iterdir()) and not force:
+            print(f"[错误] 目标目录已存在且非空: {out_dir}")
+            print("       请更换 --out 路径，或添加 --force 覆盖/复用该目录。")
+            return 1
+
+    plan = ExportPlan(
+        sdk=chosen_sdk,
+        board=chosen_board,
+        example=chosen_ex,
+        export_type=export_type,
+        out_dir=out_dir,
+        jobs=eff_jobs,
+    )
+    return _execute_export_with_summary(plan, cfg)
 
 
 def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) -> int:
@@ -5207,6 +5355,64 @@ def main() -> int:
         add_help=False,
         help="运行内置 Linux/WSL2 一键工具链部署脚本 (支持 --dry-run / --help / --print-path 等)",
     )
+    export_parser = subparsers.add_parser(
+        "export",
+        help="非交互一键导出指定 SDK / Board / Example 工程",
+    )
+    export_parser.add_argument(
+        "--sdk",
+        default=None,
+        help="SDK 路径或目录名 (默认使用 config.json 中的 default_sdk)",
+    )
+    export_parser.add_argument(
+        "-b",
+        "--board",
+        required=True,
+        help="目标 Board 名称",
+    )
+    export_parser.add_argument(
+        "-e",
+        "--example",
+        required=True,
+        help="Example 相对路径 (如 examples/demo_apps/hello_world) 或名称",
+    )
+    export_parser.add_argument(
+        "--core",
+        default=None,
+        help="可选：多核芯片的 core_id (如 cm33_core0)",
+    )
+    export_parser.add_argument(
+        "-t",
+        "--type",
+        dest="export_type",
+        choices=("repo", "freestanding", "standalone"),
+        default="standalone",
+        help="导出工程类型 (默认: standalone)",
+    )
+    export_parser.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="可选：导出目标目录 (默认: <当前目录>/<board>_<example>_<rp|fs|sta>)",
+    )
+    export_parser.add_argument(
+        "-j",
+        "--jobs",
+        dest="export_jobs",
+        type=int,
+        default=None,
+        help=f"编译/导出并行线程数 -j (默认读取 config.json 或 {DEFAULT_JOBS})",
+    )
+    export_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="强制重建 SDK SQLite 索引缓存",
+    )
+    export_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="允许覆盖/复用已存在的非空目标目录",
+    )
 
     args = parser.parse_args()
 
@@ -5231,6 +5437,20 @@ def main() -> int:
             example_detail_lines=args.example_detail_lines,
             jlink_path=args.jlink_path,
             show_only=args.show,
+        )
+
+    if args.command == "export":
+        export_jobs = args.export_jobs if args.export_jobs is not None else args.jobs
+        return run_export(
+            board=args.board,
+            example=args.example,
+            sdk_arg=args.sdk,
+            core_id=args.core,
+            export_type=args.export_type,
+            out_dir_arg=args.out,
+            jobs=export_jobs,
+            refresh=args.refresh,
+            force=args.force,
         )
 
     cfg = load_config()
