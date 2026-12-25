@@ -3880,6 +3880,7 @@ def write_help_bat(
         ":armgcc_inject\n"
         'if not "%ARMGCC_DIR%"=="" set "PATH=%ARMGCC_DIR%\\bin;%PATH%"\n\n'
         ":armgcc_ready\n"
+        "verify >nul\n"
         f'set "DEFAULT_ELF={art["win_elf"]}"\n'
         f'set "DEFAULT_BIN={art["win_bin"]}"\n'
         f'set "JLINK_DEVICE={device_id}"\n'
@@ -3903,11 +3904,11 @@ def write_help_bat(
         'set "ELF_FILE="\n'
         'if exist "%DEFAULT_ELF%" (\n'
         '    set "ELF_FILE=%DEFAULT_ELF%"\n'
-        "    goto :eof\n"
+        "    exit /b 0\n"
         ")\n"
         'for /r "%SCRIPT_DIR%" %%F in (*.elf) do (\n'
         '    set "ELF_FILE=%%~fF"\n'
-        "    goto :eof\n"
+        "    exit /b 0\n"
         ")\n"
         "echo [ERROR] ELF file not found. Please run build_debug.bat first. 1>&2\n"
         "exit /b 1\n\n"
@@ -3924,7 +3925,7 @@ def write_help_bat(
         '    for /f "delims=" %%J in (\'where JLink.exe\') do (\n'
         '        set "JLINK_BIN=%%~fJ"\n'
         '        set "JLINK_SHOW=JLink.exe"\n'
-        "        goto :eof\n"
+        "        exit /b 0\n"
         "    )\n"
         ")\n"
         'if not "%CONFIG_JLINK_PATH%"=="" (\n'
@@ -3932,12 +3933,12 @@ def write_help_bat(
         '    if exist "%CONFIG_JLINK_PATH%\\JLink.exe" set "JLINK_BIN=%CONFIG_JLINK_PATH%\\JLink.exe"\n'
         "    goto :resolve_jlink_show_custom\n"
         ")\n"
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":resolve_jlink_show_custom\n"
         'set "JLINK_SHOW="%JLINK_BIN%""\n'
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":parse_jlink_sn_args\n"
-        'if "%~1"=="" goto :eof\n'
+        'if "%~1"=="" exit /b 0\n'
         'if /i "%~1"=="--sn" (\n'
         '    if "%~2"=="" (\n'
         "        echo [ERROR] --sn requires a J-Link serial number. 1>&2\n"
@@ -3974,22 +3975,22 @@ def write_help_bat(
         '    set "JLINK_EXEC_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
         '    set "JLINK_DISP_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
         ")\n"
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":save_jlink_sn\n"
-        'if "%~1"=="" goto :eof\n'
+        'if "%~1"=="" exit /b 0\n'
         'set "PREV_SN="\n'
         'if exist "%JLINK_SN_FILE%" (\n'
         '    for /f "usebackq tokens=1" %%S in ("%JLINK_SN_FILE%") do set "PREV_SN=%%S"\n'
         ")\n"
-        'if "%PREV_SN%"=="%~1" goto :eof\n'
+        'if "%PREV_SN%"=="%~1" exit /b 0\n'
         '> "%JLINK_SN_FILE%" echo %~1\n'
         'echo ^>^>^> Saved J-Link S/N to %JLINK_SN_FILE%: %~1 ^(next flash will use -SelectEmuBySN %~1^)\n'
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":save_jlink_after_flash\n"
         'set "FINAL_SN=%DETECTED_SN%"\n'
         'if "%FINAL_SN%"=="" set "FINAL_SN=%JLINK_SN%"\n'
         'if not "%FINAL_SN%"=="" call :save_jlink_sn "%FINAL_SN%"\n'
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":fallback_retry_flash\n"
         'echo [WARN] Saved J-Link ^(S/N: %JLINK_SN%^) not found, falling back to auto-select a new J-Link... 1>&2\n'
         'set "JLINK_SN="\n'
@@ -3998,7 +3999,7 @@ def write_help_bat(
         '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" > "%JLINK_LOG%" 2>&1\n'
         'set "JLINK_RC=%errorlevel%"\n'
         'type "%JLINK_LOG%"\n'
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":generate_jlink_script\n"
         "if not defined JLINK_DEVICE (\n"
         f"    echo [ERROR] Unknown J-Link target. See {flash.url} 1>&2\n"
@@ -4014,7 +4015,7 @@ def write_help_bat(
         "    echo g\n"
         "    echo q\n"
         ') > "%JLINK_SCRIPT%"\n'
-        "goto :eof\n\n"
+        "exit /b 0\n\n"
         ":do_size\n"
         "call :find_elf || exit /b 1\n"
         'echo ^>^>^> ELF: %ELF_FILE%\n'
