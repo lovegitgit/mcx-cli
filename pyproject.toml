@@ -55,6 +55,9 @@ path = "mcx_cli/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["mcx_cli"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/setup_env.sh" = "mcx_cli/scripts/setup_env.sh"
+
 [tool.hatch.build.targets.sdist]
 include = [
   "mcx_cli/**",

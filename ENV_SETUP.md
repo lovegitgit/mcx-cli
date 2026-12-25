@@ -34,8 +34,8 @@
 # 2. 执行默认一键部署
 ./scripts/setup_env.sh
 
-# 3. 可选参数：指定 Python 版本与 SDK 路径（用于安装 SDK requirements.txt）
-./scripts/setup_env.sh --python-version 3.11.4 --sdk-dir /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC
+# 3. 可选参数：指定 Python 版本，或按需额外安装 SDK requirements.txt（默认不安装）
+./scripts/setup_env.sh --python-version 3.11.4 --install-sdk-reqs --sdk-dir /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC
 
 # 4. 让新环境变量在当前终端生效
 source ~/.bashrc

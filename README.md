@@ -28,16 +28,19 @@
 确保当前 Python 版本 `>= 3.10`（Windows 下会自动安装 `windows-curses`）：
 
 ```bash
-# 方式 1：直接从源码目录安装
+# 方式 1：从 PyPI 直接安装 / 升级（内置 Linux/WSL2 部署脚本）
+python -m pip install -U mcx-cli
+
+# 方式 2：从源码目录安装
 python -m pip install .
 
-# 方式 2：开发模式安装（修改源码即时生效）
+# 方式 3：开发模式安装（修改源码即时生效）
 python -m pip install -e .
 
-# 方式 3：构建纯 Python 通用 wheel（产出 dist/mcx_cli-0.1.0-py3-none-any.whl）
+# 方式 4：构建纯 Python 通用 wheel（产出 dist/mcx_cli-*.whl，含 scripts/setup_env.sh）
 python -m pip install --upgrade build
 python -m build --wheel
-python -m pip install dist/mcx_cli-0.1.0-py3-none-any.whl
+python -m pip install dist/mcx_cli-*.whl
 ```
 
 > **提示**：如未提前安装 SDK Python 依赖，建议按所用 SDK 补装：
@@ -46,6 +49,17 @@ python -m pip install dist/mcx_cli-0.1.0-py3-none-any.whl
 ---
 
 ## 快速上手
+
+### 0. Linux / WSL2 一键环境部署（可选，`mcx-cli setup-env`）
+
+`scripts/setup_env.sh` 已随 `.whl` 一起打包，安装 `mcx-cli` 后无需单独克隆源码即可直接调用：
+
+```bash
+mcx-cli setup-env --dry-run                                                            # 预览安装步骤
+mcx-cli setup-env                                                                      # 一键部署核心编译工具链
+mcx-cli setup-env --install-sdk-reqs --sdk-dir /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC    # 可选：额外安装 SDK requirements.txt
+mcx-cli setup-env --print-path                                                         # 查看内置脚本路径
+```
 
 ### 1. 初始化 SDK 搜索路径（`mcx-cli init`）
 
@@ -171,7 +185,7 @@ mcx-cli/
 │   ├── __main__.py          # python -m mcx_cli 入口
 │   └── cli.py               # 主程序（TUI、SQLite 索引、双平台导出与脚本生成）
 ├── scripts/
-│   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本
+│   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）
 ├── pyproject.toml           # PEP 621 / Hatchling 打包配置（支持跨平台 .whl）
 ├── ENV_SETUP.md             # Linux/WSL2 详细环境部署与 Windows 极简配置说明
 └── README.md                # 本使用说明

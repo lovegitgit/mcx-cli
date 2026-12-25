@@ -5088,7 +5088,44 @@ def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) 
     return 0
 
 
+def _locate_setup_env_script() -> Optional[Path]:
+    """Locate bundled setup_env.sh (wheel package) or repo scripts/setup_env.sh."""
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = [
+        pkg_dir / "scripts" / "setup_env.sh",
+        pkg_dir.parent / "scripts" / "setup_env.sh",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def run_setup_env(extra_args: List[str]) -> int:
+    """Invoke the bundled Linux/WSL2 toolchain setup script with pass-through arguments."""
+    script_path = _locate_setup_env_script()
+    if script_path is None:
+        print("[错误] 未找到内置的 setup_env.sh 部署脚本。", file=sys.stderr)
+        return 1
+
+    if "--print-path" in extra_args:
+        print(script_path)
+        return 0
+
+    if IS_WINDOWS:
+        print("[提示] setup_env.sh 仅用于 Linux / WSL2 环境部署；Windows 请使用 NXP MCUXpresso Installer。")
+        print(f"       脚本路径: {script_path}")
+        return 1
+
+    bash_bin = shutil.which("bash")
+    cmd = [bash_bin, str(script_path), *extra_args] if bash_bin else ["/usr/bin/env", "bash", str(script_path), *extra_args]
+    return subprocess.run(cmd).returncode
+
+
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "setup-env":
+        return run_setup_env(sys.argv[2:])
+
     parser = argparse.ArgumentParser(
         prog="mcx-cli",
         description="NXP MCUXpresso SDK interactive example exporter for WSL2/Linux.",
@@ -5164,6 +5201,11 @@ def main() -> int:
         "--jlink-path",
         default=None,
         help='设置写入配置的 J-Link 可执行文件或安装目录路径 (输入 "" 或 clear 可清除)',
+    )
+    subparsers.add_parser(
+        "setup-env",
+        add_help=False,
+        help="运行内置 Linux/WSL2 一键工具链部署脚本 (支持 --dry-run / --help / --print-path 等)",
     )
 
     args = parser.parse_args()

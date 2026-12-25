@@ -36,6 +36,7 @@ TOOLCHAIN_DIR="$HOME/opt"
 BUILD_TMP_DIR="/tmp/mcx_cli_setup_build"
 TARGET_PY_VER=""
 SDK_DIR=""
+INSTALL_SDK_REQS=0
 CMAKE_FROM_SOURCE=0
 SKIP_APT=0
 KEEP_TMP=0
@@ -60,7 +61,8 @@ Idempotent setup script for mcx-cli development environment on Ubuntu/WSL2.
 Options:
   -h, --help                  Show this help message and exit
   --python-version <ver>      Specify Python version for pyenv (default: reuse >=3.10 or install ${DEFAULT_PYTHON_VERSION})
-  --sdk-dir <path>            Path to MCUXpresso SDK (auto-detected from ~/.mcx-cli/config.json if omitted)
+  --install-sdk-reqs          Also install Python packages from SDK requirements.txt (off by default)
+  --sdk-dir <path>            Path to MCUXpresso SDK (used with --install-sdk-reqs; auto-detected from ~/.mcx-cli/config.json if omitted)
   --prefix <dir>              Install prefix for built binaries/libs (default: ${INSTALL_PREFIX})
   --toolchain-dir <dir>       Install directory for Arm GNU Toolchain (default: ${TOOLCHAIN_DIR})
   --cmake-from-source         Build CMake from GitHub source tarball instead of prebuilt binary
@@ -86,6 +88,10 @@ parse_args() {
                 [[ $# -ge 2 ]] || { log_error "--sdk-dir requires a value"; exit 1; }
                 SDK_DIR="$2"
                 shift 2
+                ;;
+            --install-sdk-reqs)
+                INSTALL_SDK_REQS=1
+                shift
                 ;;
             --prefix)
                 [[ $# -ge 2 ]] || { log_error "--prefix requires a value"; exit 1; }
@@ -324,23 +330,27 @@ except Exception:
 }
 
 step_3_python_packages() {
-    log_info "Step 3/10: Installing Python packages (pip, west, PyYAML, SDK requirements)..."
-    resolve_sdk_dir
+    log_info "Step 3/10: Installing Python packages (pip, west, PyYAML)..."
 
     local req_file=""
     local base_req_file=""
-    if [[ -n "$SDK_DIR" ]]; then
-        if [[ -f "${SDK_DIR%/}/mcuxsdk/scripts/requirements.txt" ]]; then
-            req_file="${SDK_DIR%/}/mcuxsdk/scripts/requirements.txt"
-            base_req_file="${SDK_DIR%/}/mcuxsdk/scripts/requirements-base.txt"
-        elif [[ -f "${SDK_DIR%/}/scripts/requirements.txt" ]]; then
-            req_file="${SDK_DIR%/}/scripts/requirements.txt"
-            base_req_file="${SDK_DIR%/}/scripts/requirements-base.txt"
+    if [[ "$INSTALL_SDK_REQS" -eq 1 ]]; then
+        resolve_sdk_dir
+        if [[ -n "$SDK_DIR" ]]; then
+            if [[ -f "${SDK_DIR%/}/mcuxsdk/scripts/requirements.txt" ]]; then
+                req_file="${SDK_DIR%/}/mcuxsdk/scripts/requirements.txt"
+                base_req_file="${SDK_DIR%/}/mcuxsdk/scripts/requirements-base.txt"
+            elif [[ -f "${SDK_DIR%/}/scripts/requirements.txt" ]]; then
+                req_file="${SDK_DIR%/}/scripts/requirements.txt"
+                base_req_file="${SDK_DIR%/}/scripts/requirements-base.txt"
+            else
+                log_warn "No requirements.txt found under SDK_DIR=${SDK_DIR}; skipping SDK pip requirements."
+            fi
         else
-            log_warn "No requirements.txt found under SDK_DIR=${SDK_DIR}; skipping SDK pip requirements."
+            log_info "No SDK directory specified or cached in ~/.mcx-cli/config.json; skipping SDK requirements.txt."
         fi
     else
-        log_info "No SDK directory specified or cached in ~/.mcx-cli/config.json; skipping SDK requirements.txt."
+        log_info "Skipping SDK requirements.txt by default (pass --install-sdk-reqs to enable)."
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -643,18 +653,26 @@ step_8_bashrc() {
 }
 
 step_9_deploy_mcx_cli() {
-    log_info "Step 9/10: Installing mcx-cli package via pip from ${REPO_ROOT}..."
-    if [[ ! -f "${REPO_ROOT}/pyproject.toml" ]]; then
-        log_error "pyproject.toml not found at ${REPO_ROOT}"
-        exit 1
+    if [[ -f "${REPO_ROOT}/pyproject.toml" ]]; then
+        log_info "Step 9/10: Installing mcx-cli package via pip from ${REPO_ROOT}..."
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install ${REPO_ROOT}"
+            return 0
+        fi
+        "$PYTHON_BIN" -m pip install "$REPO_ROOT"
+    else
+        log_info "Step 9/10: Ensuring mcx-cli package is installed in ${PYTHON_BIN}..."
+        if "$PYTHON_BIN" -c "import mcx_cli" >/dev/null 2>&1; then
+            log_ok "mcx-cli is already installed in ${PYTHON_BIN}."
+            return 0
+        fi
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install -U mcx-cli"
+            return 0
+        fi
+        "$PYTHON_BIN" -m pip install -U mcx-cli
     fi
 
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        log_info "[DRY-RUN] ${PYTHON_BIN} -m pip install ${REPO_ROOT}"
-        return 0
-    fi
-
-    "$PYTHON_BIN" -m pip install "$REPO_ROOT"
     if [[ "$USE_PYENV" -eq 1 ]]; then
         "$PYENV_BIN" rehash
     fi
