@@ -8,7 +8,7 @@ Features:
   3. Per-SDK SQLite index (<sdk_root>/.mcx_cli_index.db) built once in parallel -> instant lookup
   4. Single-session seamless curses TUI across all 6 steps (zero shell flickering)
   5. Export modes: repo / freestanding / standalone (in-place build & zero-copy flatten)
-  6. Full CPU parallelization (-jN) + Windows MCUXpresso for VS Code compatibility + help.sh / help.bat
+  6. Full CPU parallelization (-jN) + Windows MCUXpresso for VS Code compatibility + project subcommands
 """
 
 import argparse
@@ -37,7 +37,18 @@ import yaml
 from west.app.main import WestApp
 from west.version import __version__ as WEST_VERSION
 
-IS_WINDOWS = sys.platform == "win32"
+from mcx_cli.ops import (
+    cmd_bin,
+    cmd_build,
+    cmd_clean,
+    cmd_flash,
+    cmd_info,
+    cmd_jlink,
+    cmd_set_sdk,
+    cmd_size,
+)
+from mcx_cli.project import ProjectMeta, load_project_meta, write_project_meta
+from mcx_cli.utils import IS_WINDOWS, is_wsl, wsl_to_win_path
 
 DEFAULT_SDK_PATH = Path("D:/NXP/mcuxpresso-sdk") if IS_WINDOWS else Path("/mnt/d/NXP/mcuxpresso-sdk")
 SDKS_ROOT_PATH = Path("D:/NXP/SDKS") if IS_WINDOWS else Path("/mnt/d/NXP/SDKS")
@@ -175,6 +186,7 @@ class ExportPlan:
     export_type: str
     out_dir: Path
     jobs: int = DEFAULT_JOBS
+    build_config: str = "debug"
 
 
 # ---------------------------------------------------------------------------
@@ -2072,6 +2084,119 @@ def tui_select_jobs(stdscr, current_jobs: int) -> Optional[int]:
             return None
 
 
+def _apply_armgcc_items(configs: List[str], items: object) -> bool:
+    """Apply +armgcc@<cfg> and -armgcc@<cfg> entries from an example.yml list."""
+    if not isinstance(items, list):
+        return False
+    saw_plus = False
+    for raw in items:
+        s = str(raw).strip()
+        if s.startswith("+armgcc@"):
+            cfg = s[len("+armgcc@") :].strip()
+            if cfg and cfg not in configs:
+                configs.append(cfg)
+            saw_plus = True
+        elif s.startswith("-armgcc@"):
+            cfg = s[len("-armgcc@") :].strip()
+            if cfg in configs:
+                configs.remove(cfg)
+    return saw_plus
+
+
+def discover_build_configs(sdk: SdkInfo, board: str, ex: ExampleInfo) -> List[str]:
+    """Read supported armgcc build configs from board and example example.yml files."""
+    if not sdk.mcuxsdk_dir:
+        return ["debug", "release"]
+    mcux = sdk.mcuxsdk_dir
+    configs: List[str] = []
+    saw_board_cfg = False
+
+    board_ymls = [mcux / "examples" / "_boards" / board / "example.yml"]
+    if ex.core_id:
+        board_ymls.append(mcux / "examples" / "_boards" / board / ex.core_id / "example.yml")
+    for byml in board_ymls:
+        if not byml.is_file():
+            continue
+        try:
+            data = yaml.safe_load(byml.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            data = None
+        if isinstance(data, dict) and _apply_armgcc_items(configs, data.get("board.toolchains")):
+            saw_board_cfg = True
+
+    if not saw_board_cfg or not configs:
+        configs = ["debug", "release"]
+
+    ex_yml = mcux / ex.rel_path / "example.yml"
+    if ex_yml.is_file():
+        try:
+            ex_data = yaml.safe_load(ex_yml.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            ex_data = None
+        if isinstance(ex_data, dict):
+            for body in ex_data.values():
+                if not isinstance(body, dict):
+                    continue
+                boards_map = body.get("boards")
+                if not isinstance(boards_map, dict):
+                    continue
+                if ex.board_key and ex.board_key in boards_map:
+                    _apply_armgcc_items(configs, boards_map.get(ex.board_key))
+                elif board in boards_map:
+                    _apply_armgcc_items(configs, boards_map.get(board))
+
+    ordered: List[str] = []
+    for preferred in ("debug", "release"):
+        if preferred in configs and preferred not in ordered:
+            ordered.append(preferred)
+    for cfg in configs:
+        if cfg not in ordered:
+            ordered.append(cfg)
+    return ordered or ["debug", "release"]
+
+
+def tui_select_build_config(stdscr, avail_configs: List[str], current_config: str) -> Optional[str]:
+    """Allow user to pick --config target discovered from SDK YAML metadata."""
+    options = avail_configs or ["debug", "release"]
+    idx = options.index(current_config) if current_config in options else 0
+
+    while True:
+        clear_screen(stdscr)
+        max_y, max_x = stdscr.getmaxyx()
+        safe_addstr(stdscr, 0, 1, "MCX-CLI — 选择编译配置 (--config)", curses.A_BOLD | curses.color_pair(1))
+        safe_addstr(stdscr, 1, 1, f"当前配置: {current_config} | SDK 可选项共 {len(options)} 个", curses.color_pair(3))
+        safe_addstr(stdscr, 2, 1, "操作: [↑/↓] 选择  [Enter] 确认  [ESC / q] 取消返回", curses.color_pair(4))
+        safe_addstr(stdscr, 3, 1, "-" * max(10, max_x - 3))
+
+        view_h = max(4, max_y - 6)
+        start = max(0, min(idx - view_h // 2, max(0, len(options) - view_h)))
+        for row_i, opt in enumerate(options[start : start + view_h]):
+            y = 5 + row_i
+            real_i = start + row_i
+            tags: List[str] = []
+            if opt == "debug":
+                tags.append("默认")
+            if opt == current_config:
+                tags.append("当前")
+            tag_str = f"  ({' / '.join(tags)})" if tags else ""
+            line = f"  {real_i + 1}. {opt}{tag_str}"
+            if real_i == idx:
+                safe_addstr(stdscr, y, 1, pad_to_width(line, max(10, max_x - 3)), selected_attr())
+            else:
+                safe_addstr(stdscr, y, 1, line)
+
+        stdscr.refresh()
+        key = stdscr.get_wch()
+        if key == curses.KEY_UP:
+            idx = (idx - 1) % len(options)
+        elif key == curses.KEY_DOWN:
+            idx = (idx + 1) % len(options)
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            return options[idx]
+        elif key in ("\x1b", "q", "Q"):
+            return None
+
+
 def tui_confirm_summary(
     stdscr,
     sdk: SdkInfo,
@@ -2080,6 +2205,8 @@ def tui_confirm_summary(
     export_type: str,
     out_dir: Path,
     jobs: int = DEFAULT_JOBS,
+    build_config: str = "debug",
+    avail_configs: Optional[List[str]] = None,
 ) -> str:
     """In-TUI final confirmation panel (Step 6/6)."""
     curses.curs_set(0)
@@ -2087,10 +2214,12 @@ def tui_confirm_summary(
     ruby_bin = detect_preferred_ruby_bin()
     ninja_bin = shutil.which("ninja", path=build_tool_env(jobs)["PATH"])
     nproc = os.cpu_count() or 8
+    cfg_list = avail_configs or ["debug", "release"]
 
     menu_actions = [
-        ("export", f"确认导出到目标目录并生成 {'help.bat' if IS_WINDOWS else 'help.sh'}  [Enter / y]"),
+        ("export", "确认导出到目标目录并生成工程元数据与 help.md  [Enter / y]"),
         ("set_jobs", f"修改编译并行度 -j (当前 -j{jobs})      [j]"),
+        ("set_config", f"选择编译配置 --config (当前 {build_config})  [c]"),
         ("back_dir", "返回修改导出目标目录                [d]"),
         ("back_type", "返回重选导出类型                    [t]"),
         ("back_example", "返回重选 Example                    [e]"),
@@ -2115,6 +2244,7 @@ def tui_confirm_summary(
             f"  Example 路径   : {ex.rel_path}",
             f"  Core ID        : {ex.core_id or 'single-core'}",
             f"  导出类型       : {export_type}",
+            f"  编译配置       : {build_config} (可选: {', '.join(cfg_list)})",
             f"  导出目标目录   : {out_dir}",
             f"  ARMGCC 工具链  : {armgcc if armgcc else '未检测到'}",
             f"  并行线程 (-j)  : -j{jobs} (本机 CPU {nproc} 核) | Ninja={ninja_bin or 'N/A'} | Ruby={ruby_bin or 'N/A'}",
@@ -2131,7 +2261,7 @@ def tui_confirm_summary(
 
         safe_addstr(stdscr, y, 1, "-" * max(10, max_x - 3))
         y += 1
-        safe_addstr(stdscr, y, 1, "请选择操作 ([↑/↓] + [Enter]，或直接按快捷键 y/j/d/t/e/r/q):", curses.color_pair(4))
+        safe_addstr(stdscr, y, 1, "请选择操作 ([↑/↓] + [Enter]，或直接按快捷键 y/j/c/d/t/e/r/q):", curses.color_pair(4))
         y += 1
 
         for i, (_, label) in enumerate(menu_actions):
@@ -2155,6 +2285,8 @@ def tui_confirm_summary(
             return "export"
         elif key in ("j", "J"):
             return "set_jobs"
+        elif key in ("c", "C"):
+            return "set_config"
         elif key in ("d", "D"):
             return "back_dir"
         elif key in ("t", "T"):
@@ -2185,6 +2317,8 @@ def run_tui_wizard(
     chosen_type: Optional[str] = None
     chosen_dir: Optional[Path] = None
     chosen_jobs = max(1, initial_jobs)
+    avail_configs: List[str] = ["debug", "release"]
+    chosen_config = "debug"
     need_refresh = initial_refresh
 
     while True:
@@ -2262,6 +2396,8 @@ def run_tui_wizard(
             if action == "quit" or res_ex is None:
                 return None
             chosen_example = res_ex
+            avail_configs = discover_build_configs(chosen_sdk, chosen_board, chosen_example)
+            chosen_config = "debug" if "debug" in avail_configs else avail_configs[0]
             chosen_dir = None
             step = 4
 
@@ -2323,6 +2459,8 @@ def run_tui_wizard(
                 chosen_type,
                 chosen_dir,
                 chosen_jobs,
+                build_config=chosen_config,
+                avail_configs=avail_configs,
             )
             if decision == "export":
                 return ExportPlan(
@@ -2332,11 +2470,16 @@ def run_tui_wizard(
                     export_type=chosen_type,
                     out_dir=chosen_dir,
                     jobs=chosen_jobs,
+                    build_config=chosen_config,
                 )
             if decision == "set_jobs":
                 new_jobs = tui_select_jobs(stdscr, chosen_jobs)
                 if new_jobs is not None:
                     chosen_jobs = new_jobs
+            elif decision == "set_config":
+                new_cfg = tui_select_build_config(stdscr, avail_configs, chosen_config)
+                if new_cfg is not None:
+                    chosen_config = new_cfg
             elif decision == "back_dir":
                 step = 5
             elif decision == "back_type":
@@ -2350,7 +2493,7 @@ def run_tui_wizard(
 
 
 # ---------------------------------------------------------------------------
-# Build scripts, VS Code compatibility & help.sh generation
+# Build scripts, VS Code compatibility & project metadata generation
 # ---------------------------------------------------------------------------
 
 def _write_crlf_text(path: Path, text: str) -> None:
@@ -2425,15 +2568,15 @@ def write_build_scripts_for_repo_or_freestanding(
     ex: ExampleInfo,
     export_type: str,
     jobs: int = DEFAULT_JOBS,
+    build_config: str = "debug",
 ) -> None:
     assert sdk.mcuxsdk_dir is not None
     default_jobs = max(1, jobs)
 
     if IS_WINDOWS:
         win_sdk_dir = wsl_to_win_path(sdk.mcuxsdk_dir, "\\")
-        win_out_dir = wsl_to_win_path(out_dir, "\\")
         win_rel_path = ex.rel_path.replace("/", "\\")
-        app_src_win = f"{win_sdk_dir}\\{win_rel_path}" if export_type == "repo" else win_out_dir
+        app_src_win = f"%SDK_DIR%\\{win_rel_path}" if export_type == "repo" else "%SCRIPT_DIR%"
         core_opt = f"-Dcore_id={ex.core_id} " if ex.core_id else ""
         extra_cmake = f"-- {core_opt}" if core_opt else ""
         py_cmd = "python"
@@ -2469,6 +2612,9 @@ def write_build_scripts_for_repo_or_freestanding(
             ("clean.bat", clean_bat),
         ):
             _write_crlf_text(out_dir / fname, body)
+        if build_config and build_config not in ("debug", "release"):
+            custom_bat = f'@echo off\ncall "%~dp0build_debug.bat" {build_config} %*\n'
+            _write_crlf_text(out_dir / f"build_{build_config}.bat", custom_bat)
         return
 
     app_src = "${SDK_DIR}/" + ex.rel_path if export_type == "repo" else "${SCRIPT_DIR}"
@@ -2547,6 +2693,16 @@ echo ">>> Cleaned build directories."
         target = out_dir / fname
         target.write_text(body, encoding="utf-8")
         target.chmod(0o755)
+    if build_config and build_config not in ("debug", "release"):
+        custom_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            f'exec "$SCRIPT_DIR/build_debug.sh" {shlex.quote(build_config)} "$@"\n'
+        )
+        custom_path = out_dir / f"build_{build_config}.sh"
+        custom_path.write_text(custom_sh, encoding="utf-8")
+        custom_path.chmod(0o755)
 
 
 def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
@@ -2554,8 +2710,7 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
     default_jobs = max(1, jobs)
     if IS_WINDOWS:
         bat_header = _win_bat_jobs_and_armgcc_header(default_jobs, parse_build_type=False)
-        for bat_name in ("build_debug.bat", "build_release.bat", "build_all.bat"):
-            bat_path = out_dir / bat_name
+        for bat_path in sorted(out_dir.glob("build_*.bat")):
             if not bat_path.is_file():
                 continue
             try:
@@ -2567,7 +2722,7 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
             except OSError:
                 pass
 
-        if not (out_dir / "build_debug.bat").is_file() and (out_dir / "CMakeLists.txt").is_file():
+        if not any(out_dir.glob("build_*.bat")) and (out_dir / "CMakeLists.txt").is_file():
             fallback_bat = (
                 bat_header
                 + 'cd /d "%~dp0" || exit /b 1\n'
@@ -2599,8 +2754,7 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
         'done\n'
         'export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"\n'
     )
-    for sh_name in ("build_debug.sh", "build_release.sh", "build_all.sh"):
-        sh_path = out_dir / sh_name
+    for sh_path in sorted(out_dir.glob("build_*.sh")):
         if not sh_path.is_file():
             continue
         try:
@@ -2624,7 +2778,7 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
         except OSError:
             pass
 
-    if not (out_dir / "build_debug.sh").is_file() and (out_dir / "CMakeLists.txt").is_file():
+    if not any(out_dir.glob("build_*.sh")) and (out_dir / "CMakeLists.txt").is_file():
         script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -2650,62 +2804,16 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
 # MCUXpresso for VS Code compatibility metadata generation
 # ---------------------------------------------------------------------------
 
-def wsl_to_win_path(path: Path, slash: str = "/") -> str:
-    s = str(path)
-    if IS_WINDOWS:
-        m_wsl = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
-        if m_wsl:
-            drive = m_wsl.group(1).upper()
-            rest = (m_wsl.group(2) or "").replace("/", slash)
-            return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
-        return s.replace("\\", slash).replace("/", slash)
-    m = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
-    if m:
-        drive = m.group(1).lower()
-        rest = (m.group(2) or "").replace("/", slash)
-        return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
-    distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
-    if distro and s.startswith("/"):
-        rel = s.lstrip("/").replace("/", slash)
-        if slash == "\\":
-            return f"\\\\wsl.localhost\\{distro}\\{rel}" if rel else f"\\\\wsl.localhost\\{distro}"
-        return f"//wsl.localhost/{distro}/{rel}" if rel else f"//wsl.localhost/{distro}"
-    wslpath_bin = shutil.which("wslpath")
-    if wslpath_bin:
-        try:
-            res = subprocess.run([wslpath_bin, "-w", s], capture_output=True, text=True, timeout=2)
-            if res.returncode == 0 and res.stdout.strip():
-                win_p = res.stdout.strip()
-                return win_p.replace("\\", slash) if slash != "\\" else win_p
-        except Exception:
-            pass
-    return s.replace("/", slash)
-
-
-def is_wsl() -> bool:
-    """Return True if running inside WSL2/WSL1 on Windows."""
-    if IS_WINDOWS:
-        return False
-    if os.environ.get("WSL_DISTRO_NAME"):
-        return True
-    try:
-        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
-        return ("microsoft" in proc_ver.lower()) or ("wsl" in proc_ver.lower())
-    except OSError:
-        return False
-
-
 def _resolve_jlink_cmd_spec(
     jlink_path: Optional[Path],
     for_windows: bool,
-) -> Tuple[str, str]:
+) -> str:
     """
-    Resolve J-Link command display string and configured executable path.
-    Priority for display command:
+    Resolve J-Link command display string.
+    Priority:
       1) System PATH has JLink.exe / JLinkExe -> simplified command
       2) Else if jlink_path is configured     -> quoted full path
       3) Else                                 -> simplified command
-    Returns (display_cmd, config_exec_path).
     """
     short_cmd = "JLink.exe" if for_windows else "JLinkExe"
     config_exec = ""
@@ -2714,10 +2822,10 @@ def _resolve_jlink_cmd_spec(
         config_exec = wsl_to_win_path(resolved, "\\") if (for_windows and IS_WINDOWS) else str(resolved)
 
     if shutil.which(short_cmd) is not None:
-        return short_cmd, config_exec
+        return short_cmd
     if config_exec:
-        return f'"{config_exec}"', config_exec
-    return short_cmd, config_exec
+        return f'"{config_exec}"'
+    return short_cmd
 
 
 def normalize_sdk_version_for_vscode(version: str) -> str:
@@ -3274,7 +3382,7 @@ def detect_artifact_names(
     ex: ExampleInfo,
     export_type: str,
 ) -> Dict[str, str]:
-    """Resolve exact ELF/BIN/SREC filenames and artifact directories for help.sh."""
+    """Resolve exact ELF/BIN/SREC filenames and artifact directories."""
     default_base = ex.name
     if ex.core_id and not default_base.endswith(f"_{ex.core_id}"):
         default_base = f"{default_base}_{ex.core_id}"
@@ -3320,805 +3428,6 @@ def detect_artifact_names(
     }
 
 
-def write_help_sh(
-    out_dir: Path,
-    sdk: SdkInfo,
-    board: str,
-    ex: ExampleInfo,
-    export_type: str,
-    jobs: int = DEFAULT_JOBS,
-    jlink_path: Optional[Path] = None,
-    flash: Optional[_FlashHelp] = None,
-) -> None:
-    flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
-    device_id = flash.device
-    art = detect_artifact_names(out_dir, ex, export_type)
-    win_out_dir = wsl_to_win_path(out_dir, "\\")
-    default_jobs = max(1, jobs)
-    wsl_env = is_wsl() and (not flash.executable or flash.executable.suffix.lower() == ".exe")
-    jlink_disp_cmd, config_jlink_posix = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=wsl_env)
-    config_jlink_escaped = shlex.quote(config_jlink_posix)
-    jlink_script_arg = (
-        wsl_to_win_path(out_dir / "flash.jlink", "\\") if wsl_env else str(out_dir / "flash.jlink")
-    )
-
-    if export_type == "standalone":
-        build_cmds = f"""  ./build_debug.sh                 # 当前目录 CMake + Ninja (-j{default_jobs}) 编译 (产物在工程根目录)
-  ./build_debug.sh -j 12           # 临时覆盖并行线程数 (-j N 或 MCX_CLI_JOBS=12 ./build_debug.sh)
-  ./build_release.sh               # 编译 Release (如有，同样支持 -j N)
-  ./clean.sh                       # 清理构建产物"""
-        vscode_art_note = f"  (注: 若用 Windows VS Code Preset 编译，产物位于 {win_out_dir}\\debug\\)"
-    else:
-        build_cmds = f"""  ./build_debug.sh                 # 多核并行编译 Debug 版本 (默认 -j{default_jobs}，产物位于 ./build_debug/)
-  ./build_debug.sh -j 12           # 临时覆盖并行线程数 (-j N 或 MCX_CLI_JOBS=12 ./build_debug.sh)
-  ./build_release.sh               # 多核并行编译 Release 版本 (产物位于 ./build_release/)
-  ./clean.sh                       # 清理 ./build_debug 与 ./build_release
-  # 或手动在 SDK 目录调用 west:
-  cd "{sdk.mcuxsdk_dir}" && west build -p always -b {board} {ex.rel_path if export_type == "repo" else str(out_dir)} -d "{out_dir}/build_debug" --toolchain armgcc --config debug -o="-j{default_jobs}"{" -- -Dcore_id=" + ex.core_id if ex.core_id else ""}"""
-        vscode_art_note = f"  (注: 若用 Windows VS Code Preset 编译，产物位于 {win_out_dir}\\debug\\)"
-
-    objcopy_and_size_section = f"""[3] ELF 转 BIN / HEX / SREC 指令 (也可直接运行 ./help.sh --bin):
-  arm-none-eabi-objcopy -O binary "{art['linux_elf']}" "{art['linux_bin']}"
-  arm-none-eabi-objcopy -O ihex   "{art['linux_elf']}" "{art['linux_art_dir']}/{art['elf_name'][:-4]}.hex"
-  arm-none-eabi-objcopy -O srec   "{art['linux_elf']}" "{art['linux_art_dir']}/{art['srec_name']}"
-
-[4] 查看 Flash / RAM 占用指令 (也可直接运行 ./help.sh --size):
-  # (1) 总览 (Flash ≈ text + data, RAM ≈ data + bss):
-  arm-none-eabi-size -B "{art['linux_elf']}"
-  # (2) 分段详细大小 (十六进制, 含 .text / .data / .bss / .m_interrupts 等):
-  arm-none-eabi-size -A -x "{art['linux_elf']}"
-  # (3) 排查占用最大的前 20 个函数/全局变量:
-  arm-none-eabi-nm --size-sort --reverse-sort -C "{art['linux_elf']}" | head -n 20
-  # (4) 查看各段链接地址 (VMA / LMA):
-  arm-none-eabi-objdump -h "{art['linux_elf']}" """
-
-    if device_id:
-        west_flash_block = ""
-        if export_type != "standalone":
-            west_flash_block = f"""
-
-  方式 B — WSL2 west flash (调试器接入 WSL2 后可用):
-     cd "{sdk.mcuxsdk_dir}" && west flash -d "{out_dir}/build_debug\""""
-
-        flash_commands = """    ./help.sh --jlink [--sn <SN>|--reset-sn]  # 生成 flash.jlink 并显示调用命令
-    ./help.sh --flash [--sn <SN>|--reset-sn]  # 烧录当前 ELF (首次成功后自动保存序列号到 .jlink_sn)"""
-        flash_section = f"""[5] {"WSL2 -> Windows JLink.exe" if wsl_env else "Linux JLinkExe"} 烧录指令 (目标设备: {device_id}):
-  方式 A — J-Link SWD 命令行 (一键生成脚本: ./help.sh --jlink | 一键烧录: ./help.sh --flash):
-     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{jlink_script_arg}"
-     # 或交互模式依次输入:
-     # J-Link> h -> loadfile "{art['win_elf'] if wsl_env else art['linux_elf']}" -> r -> g -> q{west_flash_block}"""
-    else:
-        flash_commands = ""
-        flash_section = "[5] 未确认 J-Link 目标，已停用 --jlink 和 --flash。"
-    flash_section += "\n\n" + "\n".join(f"  {line}" for line in flash.notes)
-
-    help_content = f"""#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-if [ -z "${{ARMGCC_DIR:-}}" ]; then
-  for cand in "$HOME/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi" "$HOME/toolchains/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi"; do
-    [ -x "$cand/bin/arm-none-eabi-gcc" ] && export ARMGCC_DIR="$cand" && break
-  done
-fi
-[ -n "${{ARMGCC_DIR:-}}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"
-
-DEFAULT_ELF="{art['linux_elf']}"
-DEFAULT_BIN="{art['linux_bin']}"
-JLINK_DEVICE="{device_id}"
-CONFIG_JLINK_PATH={config_jlink_escaped}
-JLINK_SN_FILE="$SCRIPT_DIR/.jlink_sn"
-ENV_JLINK_SN="${{JLINK_SN:-}}"
-JLINK_SN=""
-EXPLICIT_SN=0
-RESET_SN=0
-SN_FROM_FILE=0
-
-is_wsl() {{
-  [ -n "${{WSL_DISTRO_NAME:-}}" ] && return 0
-  grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null
-}}
-
-parse_jlink_sn_args() {{
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --sn)
-        if [ $# -lt 2 ] || [ -z "${{2:-}}" ]; then
-          echo "[错误] --sn 需要指定 J-Link 序列号" >&2
-          exit 1
-        fi
-        JLINK_SN="$2"
-        EXPLICIT_SN=1
-        shift 2
-        ;;
-      --sn=*)
-        JLINK_SN="${{1#--sn=}}"
-        if [ -z "$JLINK_SN" ]; then
-          echo "[错误] --sn= 需要指定 J-Link 序列号" >&2
-          exit 1
-        fi
-        EXPLICIT_SN=1
-        shift
-        ;;
-      --reset-sn)
-        RESET_SN=1
-        rm -f "$JLINK_SN_FILE"
-        shift
-        ;;
-      *)
-        echo "[错误] 未知参数: $1" >&2
-        exit 1
-        ;;
-    esac
-  done
-}}
-
-load_jlink_sn() {{
-  if [ -n "$JLINK_SN" ]; then
-    return 0
-  fi
-  if [ "$RESET_SN" -eq 0 ] && [ -n "$ENV_JLINK_SN" ]; then
-    JLINK_SN="$ENV_JLINK_SN"
-    return 0
-  fi
-  if [ "$RESET_SN" -eq 0 ] && [ -f "$JLINK_SN_FILE" ]; then
-    JLINK_SN="$(tr -d '[:space:]' < "$JLINK_SN_FILE" 2>/dev/null || true)"
-    if [ -n "$JLINK_SN" ]; then
-      SN_FROM_FILE=1
-    fi
-  fi
-}}
-
-save_jlink_sn() {{
-  local sn="$1"
-  [ -n "$sn" ] || return 0
-  local prev=""
-  if [ -f "$JLINK_SN_FILE" ]; then
-    prev="$(tr -d '[:space:]' < "$JLINK_SN_FILE" 2>/dev/null || true)"
-  fi
-  if [ "$prev" != "$sn" ]; then
-    printf '%s\n' "$sn" > "$JLINK_SN_FILE"
-    echo ">>> 已保存 J-Link 序列号到 $JLINK_SN_FILE: $sn (下次将自动使用 -SelectEmuBySN $sn)"
-  fi
-}}
-
-build_jlink_cmd_args() {{
-  JLINK_EXEC_ARGS=(-device "$JLINK_DEVICE" -if SWD -speed 4000 -autoconnect 1)
-  JLINK_DISP_EXTRA="-NoGui 1"
-  if [ -n "$JLINK_SN" ]; then
-    JLINK_EXEC_ARGS+=(-SelectEmuBySN "$JLINK_SN" -NoGui 1)
-    JLINK_DISP_EXTRA="-SelectEmuBySN $JLINK_SN -NoGui 1"
-  fi
-  JLINK_EXEC_ARGS+=(-ExitOnError 1 -CommandFile "$JLINK_CMD_FILE_ARG")
-}}
-
-find_elf() {{
-  if [ -f "$DEFAULT_ELF" ]; then
-    echo "$DEFAULT_ELF"
-    return 0
-  fi
-  local found
-  found="$(find "$SCRIPT_DIR" -maxdepth 3 -name "*.elf" 2>/dev/null | head -n 1 || true)"
-  if [ -n "$found" ]; then
-    echo "$found"
-    return 0
-  fi
-  echo "[错误] 未找到 ELF 文件，请先执行 ./build_debug.sh 编译！" >&2
-  return 1
-}}
-
-resolve_jlink() {{
-  local short_cmd="JLinkExe"
-  if is_wsl; then
-    short_cmd="JLink.exe"
-  fi
-  JLINK_SHORT="$short_cmd"
-  JLINK_BIN=""
-  JLINK_SHOW="$short_cmd"
-
-  if [ -n "${{JLINK_EXE:-}}" ]; then
-    local env_cand="$JLINK_EXE"
-    if [ -d "$env_cand" ]; then
-      env_cand="${{env_cand%/}}/$short_cmd"
-    fi
-    JLINK_BIN="$env_cand"
-    JLINK_SHOW="\\"$env_cand\\""
-    return 0
-  fi
-
-  if command -v "$short_cmd" >/dev/null 2>&1; then
-    JLINK_BIN="$(command -v "$short_cmd")"
-    JLINK_SHOW="$short_cmd"
-    return 0
-  fi
-
-  if [ -n "$CONFIG_JLINK_PATH" ]; then
-    local cfg_cand="$CONFIG_JLINK_PATH"
-    if [ -d "$cfg_cand" ]; then
-      cfg_cand="${{cfg_cand%/}}/$short_cmd"
-    fi
-    JLINK_BIN="$cfg_cand"
-    JLINK_SHOW="\\"$cfg_cand\\""
-    return 0
-  fi
-}}
-
-generate_jlink_script() {{
-  if [ -z "$JLINK_DEVICE" ]; then
-    echo "[错误] 无法确认 J-Link 目标，请查阅 {flash.url}" >&2
-    return 1
-  fi
-  local fw_file fw_arg
-  fw_file="$(find_elf)"
-  JLINK_SCRIPT="$SCRIPT_DIR/flash.jlink"
-  if is_wsl && [[ "${{JLINK_BIN:-$JLINK_SHORT}}" == *.[eE][xX][eE] ]] && command -v wslpath >/dev/null 2>&1; then
-    fw_arg="$(wslpath -w "$fw_file")"
-    JLINK_CMD_FILE_ARG="$(wslpath -w "$JLINK_SCRIPT")"
-  else
-    fw_arg="$fw_file"
-    JLINK_CMD_FILE_ARG="$JLINK_SCRIPT"
-  fi
-
-  cat > "$JLINK_SCRIPT" <<JEOF
-r
-h
-loadfile "$fw_arg"
-r
-g
-q
-JEOF
-}}
-
-case "${{1:-}}" in
-  --size|-s)
-    ELF_FILE="$(find_elf)"
-    echo ">>> ELF: $ELF_FILE"
-    echo "--- Summary (Flash ≈ text + data, RAM ≈ data + bss) ---"
-    arm-none-eabi-size -B "$ELF_FILE"
-    echo "--- Sections (-A -x) ---"
-    arm-none-eabi-size -A -x "$ELF_FILE"
-    exit 0
-    ;;
-  --bin|-b)
-    ELF_FILE="$(find_elf)"
-    OUT_BIN="${{ELF_FILE%.elf}}.bin"
-    if [ "$ELF_FILE" = "$DEFAULT_ELF" ]; then
-      OUT_BIN="$DEFAULT_BIN"
-    fi
-    arm-none-eabi-objcopy -O binary "$ELF_FILE" "$OUT_BIN"
-    echo ">>> 已生成 BIN: $OUT_BIN ($(ls -lh "$OUT_BIN" | awk '{{print $5}}'))"
-    exit 0
-    ;;
-  --jlink|-j)
-    shift
-    parse_jlink_sn_args "$@"
-    load_jlink_sn
-    resolve_jlink
-    generate_jlink_script
-    if [ "$EXPLICIT_SN" -eq 1 ] && [ -n "$JLINK_SN" ]; then
-      save_jlink_sn "$JLINK_SN"
-    fi
-    build_jlink_cmd_args
-    echo ">>> 已生成 J-Link 烧录脚本: $JLINK_SCRIPT"
-    if [ -n "$JLINK_SN" ]; then
-      echo ">>> 已绑定 J-Link S/N: $JLINK_SN (配置文件: $JLINK_SN_FILE)"
-    fi
-    if is_wsl; then
-      echo ">>> 运行环境: WSL2 (跨系统调用 Windows $JLINK_SHORT)"
-    else
-      echo ">>> 运行环境: Linux ($JLINK_SHORT)"
-    fi
-    echo "--- 脚本内容 ($JLINK_SCRIPT) ---"
-    cat "$JLINK_SCRIPT"
-    echo "--- 调用指令 ---"
-    echo "$JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 $JLINK_DISP_EXTRA -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\""
-    echo ""
-    echo "提示: 可直接运行 ./help.sh --flash 一键执行烧录 (可用 --sn <SN> 指定或 --reset-sn 清除绑定)。"
-    exit 0
-    ;;
-  --flash|-f)
-    shift
-    parse_jlink_sn_args "$@"
-    load_jlink_sn
-    resolve_jlink
-    generate_jlink_script
-    if [ -z "$JLINK_BIN" ] && is_wsl; then
-      for cand in "/mnt/c/Program Files/SEGGER"/JLink*/JLink.exe "/mnt/c/Program Files (x86)/SEGGER"/JLink*/JLink.exe; do
-        if [ -x "$cand" ] || [ -f "$cand" ]; then
-          JLINK_BIN="$cand"
-          break
-        fi
-      done
-    fi
-    build_jlink_cmd_args
-    if [ -z "$JLINK_BIN" ]; then
-      echo "[错误] 未找到可用的 $JLINK_SHORT。" >&2
-      echo "  可通过以下任一方式配置后重试:" >&2
-      echo "    1) mcx-cli init --jlink-path \\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\"" >&2
-      echo "    2) JLINK_EXE=\\"/mnt/c/Program Files/SEGGER/JLink/JLink.exe\\" ./help.sh --flash" >&2
-      echo "    3) 手动运行: $JLINK_SHOW -device $JLINK_DEVICE -if SWD -speed 4000 -autoconnect 1 $JLINK_DISP_EXTRA -ExitOnError 1 -CommandFile \\"$JLINK_CMD_FILE_ARG\\"" >&2
-      exit 1
-    fi
-    if [ ! -e "$JLINK_BIN" ] && ! command -v "$JLINK_BIN" >/dev/null 2>&1; then
-      echo "[错误] 配置的 J-Link 路径不存在: $JLINK_BIN" >&2
-      exit 1
-    fi
-    if [ -n "$JLINK_SN" ]; then
-      echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE (S/N: $JLINK_SN) ..."
-    else
-      echo ">>> 使用 $JLINK_BIN 烧录 $JLINK_DEVICE ..."
-    fi
-    TMP_JLINK_LOG="$(mktemp)"
-    set +e
-    "$JLINK_BIN" "${{JLINK_EXEC_ARGS[@]}}" 2>&1 | tee "$TMP_JLINK_LOG"
-    JLINK_RC=${{PIPESTATUS[0]}}
-    set -e
-    if [ "$JLINK_RC" -ne 0 ] && [ "$SN_FROM_FILE" -eq 1 ] && ! tr -d '\\r' < "$TMP_JLINK_LOG" | grep -qiE 'Connecting to J-Link via USB\\.\\.\\.O\\.K\\.|Firmware:'; then
-      echo "[警告] 未找到已绑定的 J-Link (S/N: $JLINK_SN)，回退为自动选择新的 J-Link 重试烧录..." >&2
-      JLINK_SN=""
-      SN_FROM_FILE=0
-      build_jlink_cmd_args
-      set +e
-      "$JLINK_BIN" "${{JLINK_EXEC_ARGS[@]}}" 2>&1 | tee "$TMP_JLINK_LOG"
-      JLINK_RC=${{PIPESTATUS[0]}}
-      set -e
-    fi
-    if [ "$JLINK_RC" -eq 0 ]; then
-      DETECTED_SN="$(tr -d '\\r' < "$TMP_JLINK_LOG" | sed -nE 's/.*(S\\/N|Serial [Nn]umber)[[:space:]]*:[[:space:]]*([0-9]+).*/\\2/p' | tail -n 1 || true)"
-      FINAL_SN="${{DETECTED_SN:-$JLINK_SN}}"
-      if [ -n "$FINAL_SN" ]; then
-        save_jlink_sn "$FINAL_SN"
-      fi
-    fi
-    rm -f "$TMP_JLINK_LOG"
-    exit "$JLINK_RC"
-    ;;
-esac
-
-cat << 'EOF'
-========================================================================
-  MCX-CLI 导出工程使用说明 ({ex.name})
-========================================================================
-  快捷子命令:
-    ./help.sh            # 显示本说明
-    ./help.sh --size     # 直接查看当前编译产物 Flash / RAM 占用
-    ./help.sh --bin      # 直接将当前 ELF 转换为 BIN 文件
-{flash_commands}
-
-[1] 工程与产物信息:
-  SDK        : {sdk.name} ({sdk.version})
-  SDK 路径   : {sdk.path}
-  Board      : {board}{" (core_id=" + ex.core_id + ")" if ex.core_id else ""}
-  Example    : {ex.name} ({ex.rel_path})
-  导出模式   : {export_type}
-  工程目录   : {out_dir}
-  预期 ELF   : {art['elf_name']}
-    WSL2     : {art['linux_elf']}
-    Windows  : {art['win_elf']}
-  预期 BIN   : {art['bin_name']}
-    WSL2     : {art['linux_bin']}
-    Windows  : {art['win_bin']}
-{vscode_art_note}
-  生成时间   : {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-
-[2] 编译方法:
-{build_cmds}
-
-  环境变量提示 (已写入 ~/.bashrc 则无需重复执行):
-  export ARMGCC_DIR="$HOME/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi"
-  export PATH="$HOME/opt/ruby-3.2.6/bin:$ARMGCC_DIR/bin:$HOME/.local/bin:$PATH"
-
-{objcopy_and_size_section}
-
-{flash_section}
-
-[IDE 兼容] Windows MCUXpresso for VS Code 说明:
-  - 已生成 .vscode/(mcuxpresso-tools.json, settings.json, c_cpp_properties.json, tasks.json, launch.json)
-    以及 CMakePresets.json / mcux_include.json，可直接用 Windows VS Code 打开或从 MCUXpresso 插件导入。
-  - 已默认配置 "cmake.configureOnOpen": false 避免打开即卡死；WSL2 构建目录与 Windows debug/ 目录隔离。
-  - 如需导出 IAR / MCUXpresso IDE 工程，可使用 NXP 官方 west -t guiproject 命令：
-    cd "{sdk.mcuxsdk_dir}" && west build -b {board} {ex.rel_path} --toolchain iar -t guiproject{" -Dcore_id=" + ex.core_id if ex.core_id else ""} --pristine
-========================================================================
-EOF
-"""
-    help_path = out_dir / "help.sh"
-    help_path.write_text(help_content, encoding="utf-8")
-    help_path.chmod(0o755)
-
-
-def write_help_bat(
-    out_dir: Path,
-    sdk: SdkInfo,
-    board: str,
-    ex: ExampleInfo,
-    export_type: str,
-    jobs: int = DEFAULT_JOBS,
-    jlink_path: Optional[Path] = None,
-    flash: Optional[_FlashHelp] = None,
-) -> None:
-    """Generate Windows-native help.bat containing only Windows paths and ARMGCC_DIR setup guidance."""
-    assert sdk.mcuxsdk_dir is not None
-    flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
-    device_id = flash.device
-    art = detect_artifact_names(out_dir, ex, export_type)
-    win_sdk_path = wsl_to_win_path(sdk.path, "\\")
-    win_mcuxsdk_dir = wsl_to_win_path(sdk.mcuxsdk_dir, "\\")
-    win_out_dir = wsl_to_win_path(out_dir, "\\")
-    win_hex = f"{art['win_art_dir']}\\{art['elf_name'][:-4]}.hex"
-    default_jobs = max(1, jobs)
-    jlink_disp_cmd, config_jlink_win = _resolve_jlink_cmd_spec(jlink_path, for_windows=True)
-    config_jlink_win = config_jlink_win.replace('"', "")
-    win_jlink_script = f"{win_out_dir}\\flash.jlink"
-
-    detected_tc = detect_armgcc_dir()
-    example_tc_win = (
-        wsl_to_win_path(detected_tc, "\\")
-        if detected_tc
-        else "%USERPROFILE%\\.mcuxpressotools\\arm-gnu-toolchain-14.2.rel1-mingw-w64-x86_64-arm-none-eabi"
-    )
-
-    win_rel_path = ex.rel_path.replace("/", "\\")
-    if export_type == "standalone":
-        build_cmds = f"""  build_debug.bat                  # 当前目录 CMake + Ninja (-j{default_jobs}) 编译 (产物在工程根目录)
-  build_debug.bat -j 12            # 临时覆盖并行线程数 (-j N 或 set MCX_CLI_JOBS=12)
-  build_release.bat                # 编译 Release (如有，同样支持 -j N)
-  clean.bat                        # 清理构建产物"""
-    else:
-        app_arg = win_rel_path if export_type == "repo" else win_out_dir
-        core_flag = f" -- -Dcore_id={ex.core_id}" if ex.core_id else ""
-        build_cmds = f"""  build_debug.bat                  # 多核并行编译 Debug 版本 (默认 -j{default_jobs}，产物位于 .\\build_debug\\)
-  build_debug.bat -j 12            # 临时覆盖并行线程数 (-j N 或 set MCX_CLI_JOBS=12)
-  build_release.bat                # 多核并行编译 Release 版本 (产物位于 .\\build_release\\)
-  clean.bat                        # 清理 .\\build_debug 与 .\\build_release
-  # 或手动在 SDK 目录调用 west:
-  cd /d "{win_mcuxsdk_dir}" && python -m west build -p always -b {board} "{app_arg}" -d "{win_out_dir}\\build_debug" --toolchain armgcc --config debug -o=-j{default_jobs}{core_flag}"""
-
-    vscode_art_note = f"  (注: 若用 Windows VS Code Preset 编译，产物位于 {win_out_dir}\\debug\\)"
-
-    objcopy_and_size_section = f"""[3] ELF 转 BIN / HEX / SREC 指令 (也可直接运行 help.bat --bin):
-  arm-none-eabi-objcopy -O binary "{art['win_elf']}" "{art['win_bin']}"
-  arm-none-eabi-objcopy -O ihex   "{art['win_elf']}" "{win_hex}"
-  arm-none-eabi-objcopy -O srec   "{art['win_elf']}" "{art['win_srec']}"
-
-[4] 查看 Flash / RAM 占用指令 (也可直接运行 help.bat --size):
-  # (1) 总览 (Flash ~= text + data, RAM ~= data + bss):
-  arm-none-eabi-size -B "{art['win_elf']}"
-  # (2) 分段详细大小 (十六进制, 含 .text / .data / .bss / .m_interrupts 等):
-  arm-none-eabi-size -A -x "{art['win_elf']}"
-  # (3) 排查占用最大的前 20 个函数/全局变量:
-  arm-none-eabi-nm --size-sort --reverse-sort -C "{art['win_elf']}" | more
-  # (4) 查看各段链接地址 (VMA / LMA):
-  arm-none-eabi-objdump -h "{art['win_elf']}" """
-
-    if device_id:
-        west_flash_block = ""
-        if export_type != "standalone":
-            west_flash_block = f"""
-
-  方式 B — Windows west flash:
-     cd /d "{win_mcuxsdk_dir}" && python -m west flash -d "{win_out_dir}\\build_debug\""""
-
-        flash_commands = """    help.bat --jlink [--sn <SN>|--reset-sn]  # 生成 flash.jlink 并显示调用命令
-    help.bat --flash [--sn <SN>|--reset-sn]  # 烧录当前 ELF (首次成功后自动保存序列号到 .jlink_sn)"""
-        flash_section = f"""[5] Windows 端烧录指令 (目标设备: {device_id}):
-  方式 A — Windows JLink.exe SWD 命令行 (一键生成脚本: help.bat --jlink | 一键烧录: help.bat --flash):
-     {jlink_disp_cmd} -device {device_id} -if SWD -speed 4000 -autoconnect 1 -NoGui 1 -ExitOnError 1 -CommandFile "{win_jlink_script}"
-     # 或交互模式依次输入:
-     # J-Link> h -> loadfile "{art['win_elf']}" -> r -> g -> q{west_flash_block}"""
-    else:
-        flash_commands = ""
-        flash_section = "[5] 未确认 J-Link 目标，已停用 --jlink 和 --flash。"
-    flash_section += "\n\n" + "\n".join(f"  {line}" for line in flash.notes)
-
-    help_text = f"""========================================================================
-  MCX-CLI 导出工程使用说明 ({ex.name})
-========================================================================
-  快捷子命令:
-    help.bat            # 显示本说明
-    help.bat --size     # 直接查看当前编译产物 Flash / RAM 占用
-    help.bat --bin      # 直接将当前 ELF 转换为 BIN 文件
-{flash_commands}
-
-[1] 工程与产物信息:
-  SDK        : {sdk.name} ({sdk.version})
-  SDK 路径   : {win_sdk_path}
-  Board      : {board}{" (core_id=" + ex.core_id + ")" if ex.core_id else ""}
-  Example    : {ex.name} ({win_rel_path})
-  导出模式   : {export_type}
-  工程目录   : {win_out_dir}
-  预期 ELF   : {art['win_elf']}
-  预期 BIN   : {art['win_bin']}
-{vscode_art_note}
-  生成时间   : {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-
-[2] 编译方法:
-{build_cmds}
-
-[环境变量提醒] Windows 必须配置 ARMGCC_DIR 与 PATH (重要):
-  MCUXpresso Installer 不会自动配置系统环境变量 ARMGCC_DIR 或 PATH，也未做说明！
-  1) 配置 ARMGCC_DIR 为 Arm GNU Toolchain 解压根目录:
-     setx ARMGCC_DIR "{example_tc_win}"
-  2) 如需在终端手动使用 arm-none-eabi-objcopy (转 .bin) / arm-none-eabi-size (看大小)，
-     还需将 %ARMGCC_DIR%\\bin 加入 Windows PATH；或在当前终端临时设置:
-     PowerShell: $env:PATH = "{example_tc_win}\\bin;$env:PATH"
-     CMD       : set "PATH={example_tc_win}\\bin;%PATH%"
-  (直接运行 build_debug.bat / help.bat 时，若命令不在 PATH 中会自动尝试探测并临时注入)
-
-{objcopy_and_size_section}
-
-{flash_section}
-
-[IDE 兼容] Windows MCUXpresso for VS Code 说明:
-  - 已生成 .vscode\\(mcuxpresso-tools.json, settings.json, c_cpp_properties.json, tasks.json, launch.json)
-    以及 CMakePresets.json / mcux_include.json，可直接用 Windows VS Code 打开或从 MCUXpresso 插件导入。
-  - 已默认配置 "cmake.configureOnOpen": false 避免打开即卡死；命令行与 VS Code debug\\ 目录均使用 Windows 原生工具链。
-  - 如需导出 IAR / MCUXpresso IDE 工程，可使用 NXP 官方 west -t guiproject 命令：
-    cd /d "{win_mcuxsdk_dir}" && python -m west build -b {board} {ex.rel_path} --toolchain iar -t guiproject{" -Dcore_id=" + ex.core_id if ex.core_id else ""} --pristine
-========================================================================
-"""
-
-    bat_body = (
-        "@echo off\n"
-        "setlocal\n"
-        "chcp 65001 >nul\n"
-        'set "SCRIPT_DIR=%~dp0"\n'
-        'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"\n'
-        "where arm-none-eabi-objcopy >nul 2>&1\n"
-        "if errorlevel 1 goto :need_armgcc_path\n"
-        "where arm-none-eabi-size >nul 2>&1\n"
-        "if errorlevel 1 goto :need_armgcc_path\n"
-        "goto :armgcc_ready\n\n"
-        ":need_armgcc_path\n"
-        'if "%ARMGCC_DIR%"=="" (\n'
-        '    for /d %%D in ("%USERPROFILE%\\.mcuxpressotools\\arm-gnu-toolchain-*") do (\n'
-        '        if exist "%%~fD\\bin\\arm-none-eabi-gcc.exe" (\n'
-        '            set "ARMGCC_DIR=%%~fD"\n'
-        "            goto :armgcc_inject\n"
-        "        )\n"
-        "    )\n"
-        ")\n"
-        ":armgcc_inject\n"
-        'if not "%ARMGCC_DIR%"=="" set "PATH=%ARMGCC_DIR%\\bin;%PATH%"\n\n'
-        ":armgcc_ready\n"
-        "verify >nul\n"
-        f'set "DEFAULT_ELF={art["win_elf"]}"\n'
-        f'set "DEFAULT_BIN={art["win_bin"]}"\n'
-        f'set "JLINK_DEVICE={device_id}"\n'
-        f'set "CONFIG_JLINK_PATH={config_jlink_win}"\n'
-        'set "JLINK_SN_FILE=%SCRIPT_DIR%\\.jlink_sn"\n'
-        'set "ENV_JLINK_SN=%JLINK_SN%"\n'
-        'set "JLINK_SN="\n'
-        'set "EXPLICIT_SN=0"\n'
-        'set "RESET_SN=0"\n'
-        'set "SN_FROM_FILE=0"\n\n'
-        'if /i "%~1"=="--size" goto :do_size\n'
-        'if /i "%~1"=="-s" goto :do_size\n'
-        'if /i "%~1"=="--bin" goto :do_bin\n'
-        'if /i "%~1"=="-b" goto :do_bin\n'
-        'if /i "%~1"=="--jlink" goto :do_jlink\n'
-        'if /i "%~1"=="-j" goto :do_jlink\n'
-        'if /i "%~1"=="--flash" goto :do_flash\n'
-        'if /i "%~1"=="-f" goto :do_flash\n'
-        "goto :show_help\n\n"
-        ":find_elf\n"
-        'set "ELF_FILE="\n'
-        'if exist "%DEFAULT_ELF%" (\n'
-        '    set "ELF_FILE=%DEFAULT_ELF%"\n'
-        "    exit /b 0\n"
-        ")\n"
-        'for /r "%SCRIPT_DIR%" %%F in (*.elf) do (\n'
-        '    set "ELF_FILE=%%~fF"\n'
-        "    exit /b 0\n"
-        ")\n"
-        "echo [ERROR] ELF file not found. Please run build_debug.bat first. 1>&2\n"
-        "exit /b 1\n\n"
-        ":resolve_jlink\n"
-        'set "JLINK_BIN="\n'
-        'set "JLINK_SHOW=JLink.exe"\n'
-        'if not "%JLINK_EXE%"=="" (\n'
-        '    set "JLINK_BIN=%JLINK_EXE%"\n'
-        '    if exist "%JLINK_EXE%\\JLink.exe" set "JLINK_BIN=%JLINK_EXE%\\JLink.exe"\n'
-        "    goto :resolve_jlink_show_custom\n"
-        ")\n"
-        "where JLink.exe >nul 2>&1\n"
-        "if not errorlevel 1 (\n"
-        '    for /f "delims=" %%J in (\'where JLink.exe\') do (\n'
-        '        set "JLINK_BIN=%%~fJ"\n'
-        '        set "JLINK_SHOW=JLink.exe"\n'
-        "        exit /b 0\n"
-        "    )\n"
-        ")\n"
-        'if not "%CONFIG_JLINK_PATH%"=="" (\n'
-        '    set "JLINK_BIN=%CONFIG_JLINK_PATH%"\n'
-        '    if exist "%CONFIG_JLINK_PATH%\\JLink.exe" set "JLINK_BIN=%CONFIG_JLINK_PATH%\\JLink.exe"\n'
-        "    goto :resolve_jlink_show_custom\n"
-        ")\n"
-        "exit /b 0\n\n"
-        ":resolve_jlink_show_custom\n"
-        'set "JLINK_SHOW="%JLINK_BIN%""\n'
-        "exit /b 0\n\n"
-        ":parse_jlink_sn_args\n"
-        'if "%~1"=="" exit /b 0\n'
-        'if /i "%~1"=="--sn" (\n'
-        '    if "%~2"=="" (\n'
-        "        echo [ERROR] --sn requires a J-Link serial number. 1>&2\n"
-        "        exit /b 1\n"
-        "    )\n"
-        '    set "JLINK_SN=%~2"\n'
-        '    set "EXPLICIT_SN=1"\n'
-        "    shift\n"
-        "    shift\n"
-        "    goto :parse_jlink_sn_args\n"
-        ")\n"
-        'if /i "%~1"=="--reset-sn" (\n'
-        '    set "RESET_SN=1"\n'
-        '    if exist "%JLINK_SN_FILE%" del /f /q "%JLINK_SN_FILE%" >nul 2>&1\n'
-        "    shift\n"
-        "    goto :parse_jlink_sn_args\n"
-        ")\n"
-        "echo [ERROR] Unknown argument: %~1 1>&2\n"
-        "exit /b 1\n\n"
-        ":load_jlink_sn\n"
-        'if not "%JLINK_SN%"=="" goto :build_jlink_sn_args\n'
-        'if "%RESET_SN%"=="0" if not "%ENV_JLINK_SN%"=="" (\n'
-        '    set "JLINK_SN=%ENV_JLINK_SN%"\n'
-        "    goto :build_jlink_sn_args\n"
-        ")\n"
-        'if "%RESET_SN%"=="0" if exist "%JLINK_SN_FILE%" (\n'
-        '    for /f "usebackq tokens=1" %%S in ("%JLINK_SN_FILE%") do set "JLINK_SN=%%S"\n'
-        ")\n"
-        'if "%RESET_SN%"=="0" if not "%JLINK_SN%"=="" set "SN_FROM_FILE=1"\n'
-        ":build_jlink_sn_args\n"
-        'set "JLINK_EXEC_SN_ARGS="\n'
-        'set "JLINK_DISP_SN_ARGS=-NoGui 1"\n'
-        'if not "%JLINK_SN%"=="" (\n'
-        '    set "JLINK_EXEC_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
-        '    set "JLINK_DISP_SN_ARGS=-SelectEmuBySN %JLINK_SN% -NoGui 1"\n'
-        ")\n"
-        "exit /b 0\n\n"
-        ":save_jlink_sn\n"
-        'if "%~1"=="" exit /b 0\n'
-        'set "PREV_SN="\n'
-        'if exist "%JLINK_SN_FILE%" (\n'
-        '    for /f "usebackq tokens=1" %%S in ("%JLINK_SN_FILE%") do set "PREV_SN=%%S"\n'
-        ")\n"
-        'if "%PREV_SN%"=="%~1" exit /b 0\n'
-        '> "%JLINK_SN_FILE%" echo %~1\n'
-        'echo ^>^>^> Saved J-Link S/N to %JLINK_SN_FILE%: %~1 ^(next flash will use -SelectEmuBySN %~1^)\n'
-        "exit /b 0\n\n"
-        ":save_jlink_after_flash\n"
-        'set "FINAL_SN=%DETECTED_SN%"\n'
-        'if "%FINAL_SN%"=="" set "FINAL_SN=%JLINK_SN%"\n'
-        'if not "%FINAL_SN%"=="" call :save_jlink_sn "%FINAL_SN%"\n'
-        "exit /b 0\n\n"
-        ":fallback_retry_flash\n"
-        'echo [WARN] Saved J-Link ^(S/N: %JLINK_SN%^) not found, falling back to auto-select a new J-Link... 1>&2\n'
-        'set "JLINK_SN="\n'
-        'set "SN_FROM_FILE=0"\n'
-        'set "JLINK_EXEC_SN_ARGS="\n'
-        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" > "%JLINK_LOG%" 2>&1\n'
-        'set "JLINK_RC=%errorlevel%"\n'
-        'type "%JLINK_LOG%"\n'
-        "exit /b 0\n\n"
-        ":generate_jlink_script\n"
-        "if not defined JLINK_DEVICE (\n"
-        f"    echo [ERROR] Unknown J-Link target. See {flash.url} 1>&2\n"
-        "    exit /b 1\n"
-        ")\n"
-        "call :find_elf || exit /b 1\n"
-        'set "JLINK_SCRIPT=%SCRIPT_DIR%\\flash.jlink"\n'
-        "(\n"
-        "    echo r\n"
-        "    echo h\n"
-        '    echo loadfile "%ELF_FILE%"\n'
-        "    echo r\n"
-        "    echo g\n"
-        "    echo q\n"
-        ') > "%JLINK_SCRIPT%"\n'
-        "exit /b 0\n\n"
-        ":do_size\n"
-        "call :find_elf || exit /b 1\n"
-        'echo ^>^>^> ELF: %ELF_FILE%\n'
-        "echo --- Summary ^(Flash ~= text + data, RAM ~= data + bss^) ---\n"
-        'arm-none-eabi-size -B "%ELF_FILE%"\n'
-        "echo --- Sections ^(-A -x^) ---\n"
-        'arm-none-eabi-size -A -x "%ELF_FILE%"\n'
-        "exit /b 0\n\n"
-        ":do_bin\n"
-        "call :find_elf || exit /b 1\n"
-        'if /i "%ELF_FILE%"=="%DEFAULT_ELF%" (\n'
-        '    set "OUT_BIN=%DEFAULT_BIN%"\n'
-        ") else (\n"
-        '    for %%F in ("%ELF_FILE%") do set "OUT_BIN=%%~dpnF.bin"\n'
-        ")\n"
-        'arm-none-eabi-objcopy -O binary "%ELF_FILE%" "%OUT_BIN%"\n'
-        "if errorlevel 1 exit /b %errorlevel%\n"
-        'for %%F in ("%OUT_BIN%") do echo ^>^>^> Generated BIN: %OUT_BIN% ^(%%~zF bytes^)\n'
-        "exit /b 0\n\n"
-        ":do_jlink\n"
-        "shift\n"
-        "call :parse_jlink_sn_args %1 %2 %3 %4 || exit /b 1\n"
-        "call :load_jlink_sn\n"
-        "call :resolve_jlink\n"
-        "call :generate_jlink_script || exit /b 1\n"
-        'if "%EXPLICIT_SN%"=="1" if not "%JLINK_SN%"=="" call :save_jlink_sn "%JLINK_SN%"\n'
-        'echo ^>^>^> Generated J-Link script: %JLINK_SCRIPT%\n'
-        'if not "%JLINK_SN%"=="" echo ^>^>^> Bound J-Link S/N: %JLINK_SN%\n'
-        "echo --- Script Content ---\n"
-        'type "%JLINK_SCRIPT%"\n'
-        "echo --- Command ---\n"
-        'echo %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_DISP_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%"\n'
-        "echo.\n"
-        'echo Tip: Run "help.bat --flash" to flash directly ^(use --sn ^<SN^> or --reset-sn to change probe^).\n'
-        "exit /b 0\n\n"
-        ":do_flash\n"
-        "shift\n"
-        "call :parse_jlink_sn_args %1 %2 %3 %4 || exit /b 1\n"
-        "call :load_jlink_sn\n"
-        "call :resolve_jlink\n"
-        "call :generate_jlink_script || exit /b 1\n"
-        'if "%JLINK_BIN%"=="" (\n'
-        '    for /d %%D in ("%ProgramFiles%\\SEGGER\\JLink*") do (\n'
-        '        if exist "%%~fD\\JLink.exe" (\n'
-        '            set "JLINK_BIN=%%~fD\\JLink.exe"\n'
-        "            goto :do_flash_exec\n"
-        "        )\n"
-        "    )\n"
-        '    for /d %%D in ("%ProgramFiles(x86)%\\SEGGER\\JLink*") do (\n'
-        '        if exist "%%~fD\\JLink.exe" (\n'
-        '            set "JLINK_BIN=%%~fD\\JLink.exe"\n'
-        "            goto :do_flash_exec\n"
-        "        )\n"
-        "    )\n"
-        ")\n"
-        ":do_flash_exec\n"
-        'if "%JLINK_BIN%"=="" (\n'
-        "    echo [ERROR] JLink.exe not found. 1>&2\n"
-        '    echo   Please configure via: mcx-cli init --jlink-path "C:\\Program Files\\SEGGER\\JLink\\JLink.exe" 1>&2\n'
-        '    echo   Or run manually: %JLINK_SHOW% -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_DISP_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" 1>&2\n'
-        "    exit /b 1\n"
-        ")\n"
-        'if not exist "%JLINK_BIN%" (\n'
-        "    echo [ERROR] Configured J-Link path not found: %JLINK_BIN% 1>&2\n"
-        "    exit /b 1\n"
-        ")\n"
-        'if not "%JLINK_SN%"=="" (\n'
-        '    echo ^>^>^> Flashing %JLINK_DEVICE% ^(S/N: %JLINK_SN%^) using "%JLINK_BIN%" ...\n'
-        ") else (\n"
-        '    echo ^>^>^> Flashing %JLINK_DEVICE% using "%JLINK_BIN%" ...\n'
-        ")\n"
-        'set "JLINK_LOG=%TEMP%\\mcx_jlink_%RANDOM%_%RANDOM%.log"\n'
-        '"%JLINK_BIN%" -device %JLINK_DEVICE% -if SWD -speed 4000 -autoconnect 1 %JLINK_EXEC_SN_ARGS% -ExitOnError 1 -CommandFile "%JLINK_SCRIPT%" > "%JLINK_LOG%" 2>&1\n'
-        'set "JLINK_RC=%errorlevel%"\n'
-        'type "%JLINK_LOG%"\n'
-        'if not "%JLINK_RC%"=="0" if "%SN_FROM_FILE%"=="1" (\n'
-        '    findstr /i /c:"Firmware:" /c:"Connecting to J-Link via USB...O.K." "%JLINK_LOG%" >nul 2>&1\n'
-        '    if errorlevel 1 call :fallback_retry_flash\n'
-        ")\n"
-        'if "%JLINK_RC%"=="0" (\n'
-        '    set "DETECTED_SN="\n'
-        '    for /f "tokens=2 delims=:" %%A in (\'findstr /r /c:"S/N: *[0-9]" /c:"Serial [Nn]umber: *[0-9]" "%JLINK_LOG%"\') do (\n'
-        '        for /f "tokens=1" %%B in ("%%A") do set "DETECTED_SN=%%B"\n'
-        "    )\n"
-        "    call :save_jlink_after_flash\n"
-        ")\n"
-        'if exist "%JLINK_LOG%" del /f /q "%JLINK_LOG%" >nul 2>&1\n'
-        "exit /b %JLINK_RC%\n\n"
-        ":show_help\n"
-        "where python >nul 2>&1\n"
-        "if not errorlevel 1 (\n"
-        "    python -X utf8 -c \"import sys; s=open(sys.argv[1], encoding='utf-8').read(); sys.stdout.write(s.split('::===MCX_HELP_BEGIN===\\n', 1)[1])\" \"%~f0\"\n"
-        "    exit /b 0\n"
-        ")\n"
-        'set "MCX_HELP_BAT=%~f0"\n'
-        'powershell -NoProfile -Command "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $t=[IO.File]::ReadAllText($env:MCX_HELP_BAT,[Text.Encoding]::UTF8); $m=\'::===MCX_HELP_BEGIN===\'; $i=$t.IndexOf($m); if($i -ge 0){Write-Output ($t.Substring($i+$m.Length).TrimStart([char]13,[char]10))}"\n'
-        "exit /b 0\n\n"
-        "::===MCX_HELP_BEGIN===\n"
-        + help_text
-    )
-    _write_crlf_text(out_dir / "help.bat", bat_body)
-
-
 def write_help_md(
     out_dir: Path,
     sdk: SdkInfo,
@@ -4129,20 +3438,20 @@ def write_help_md(
     jlink_path: Optional[Path] = None,
     flash: Optional[_FlashHelp] = None,
 ) -> None:
-    """Generate help.md alongside help.bat/help.sh with copy-ready fenced code blocks."""
+    """Generate help.md alongside .mcx-project.json with copy-ready fenced code blocks."""
     assert sdk.mcuxsdk_dir is not None
     flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
     device_id = flash.device
     art = detect_artifact_names(out_dir, ex, export_type)
-    helper = "help.bat" if IS_WINDOWS else "./help.sh"
-    flash_commands = f"{helper} --jlink\n{helper} --flash\n" if device_id else ""
+    flash_commands = "mcx-cli jlink\nmcx-cli flash\n" if device_id else ""
+    set_sdk_md = "mcx-cli set-sdk <SDK_PATH>\n" if export_type != "standalone" else ""
     default_jobs = max(1, jobs)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     core_disp = ex.core_id if ex.core_id else "single-core"
     core_flag = f" -- -Dcore_id={ex.core_id}" if ex.core_id else ""
     core_flag_gui = f" -Dcore_id={ex.core_id}" if ex.core_id else ""
     win_jlink = IS_WINDOWS or (is_wsl() and (not flash.executable or flash.executable.suffix.lower() == ".exe"))
-    jlink_disp_cmd, _ = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=win_jlink)
+    jlink_disp_cmd = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=win_jlink)
 
     if IS_WINDOWS:
         win_sdk_path = wsl_to_win_path(sdk.path, "\\")
@@ -4203,7 +3512,7 @@ def write_help_md(
             "```bat\n"
             f'setx ARMGCC_DIR "{example_tc_win}"\n'
             "```\n\n"
-            "若尚未将 `%ARMGCC_DIR%\\bin` 加入系统 `Path`，可在当前终端临时注入（`help.bat` 在工具不在 `PATH` 时也会自动探测临时注入）：\n\n"
+            "若尚未将 `%ARMGCC_DIR%\\bin` 加入系统 `Path`，可在当前终端临时注入（`mcx-cli bin` / `mcx-cli size` 在工具不在 `PATH` 时也会自动探测临时注入）：\n\n"
             "```powershell\n"
             f'$env:PATH = "{example_tc_win}\\bin;$env:PATH"\n'
             "```\n\n"
@@ -4214,12 +3523,16 @@ def write_help_md(
         )
 
         tools_section = (
-            "## 3. ELF 转换与 Flash / RAM 占用分析\n\n"
-            "快捷命令：\n\n"
+            "## 3. 工程快捷命令与 ELF / RAM 分析\n\n"
+            "在导出工程目录内直接运行 `mcx-cli` 子命令：\n\n"
             "```bat\n"
-            "help.bat --bin\n"
-            "help.bat --size\n"
+            "mcx-cli info\n"
+            "mcx-cli build\n"
+            "mcx-cli clean\n"
+            "mcx-cli bin\n"
+            "mcx-cli size\n"
             f"{flash_commands}"
+            f"{set_sdk_md}"
             "```\n\n"
             "手动指令：\n\n"
             "```bat\n"
@@ -4308,12 +3621,16 @@ def write_help_md(
         )
 
         tools_section = (
-            "## 3. ELF 转换与 Flash / RAM 占用分析\n\n"
-            "快捷命令：\n\n"
+            "## 3. 工程快捷命令与 ELF / RAM 分析\n\n"
+            "在导出工程目录内直接运行 `mcx-cli` 子命令：\n\n"
             "```bash\n"
-            "./help.sh --bin\n"
-            "./help.sh --size\n"
+            "mcx-cli info\n"
+            "mcx-cli build\n"
+            "mcx-cli clean\n"
+            "mcx-cli bin\n"
+            "mcx-cli size\n"
             f"{flash_commands}"
+            f"{set_sdk_md}"
             "```\n\n"
             "手动指令：\n\n"
             "```bash\n"
@@ -4362,7 +3679,7 @@ def write_help_md(
             f"{west_flash_md}"
         )
     else:
-        flash_section = "## 4. 烧录\n\n未确认 J-Link 目标，已停用 `--jlink` 和 `--flash`。\n"
+        flash_section = "## 4. 烧录\n\n未确认 J-Link 目标，已停用 `mcx-cli jlink` 和 `mcx-cli flash`。\n"
     flash_section += "\n" + "\n".join(f"- {line}" for line in flash.notes) + "\n"
 
     md_content = (
@@ -4385,10 +3702,31 @@ def write_help_script(
     export_type: str,
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
+    build_config: str = "debug",
 ) -> None:
     flash = _flash_help(out_dir, sdk, board, ex, jlink_path)
-    writer = write_help_bat if IS_WINDOWS else write_help_sh
-    writer(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path, flash=flash)
+    art = detect_artifact_names(out_dir, ex, export_type)
+    meta = ProjectMeta(
+        root=out_dir,
+        export_type=export_type,
+        board=board,
+        core_id=ex.core_id,
+        example_name=ex.name,
+        example_rel_path=ex.rel_path,
+        sdk_name=sdk.name,
+        sdk_version=sdk.version,
+        sdk_path=str(sdk.path),
+        sdk_mcuxsdk_dir=str(sdk.mcuxsdk_dir) if sdk.mcuxsdk_dir else "",
+        elf_name=art["elf_name"],
+        bin_name=art["bin_name"],
+        srec_name=art["srec_name"],
+        jlink_device=flash.device,
+        notes=flash.notes,
+        default_jobs=max(1, jobs),
+        default_build_config=build_config or "debug",
+        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    write_project_meta(out_dir, meta)
     write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path, flash=flash)
 
 
@@ -4576,14 +3914,19 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
 
     assert sdk.mcuxsdk_dir is not None
     jobs = max(1, plan.jobs)
+    build_config = (plan.build_config or "debug").strip() or "debug"
     env = build_tool_env(jobs)
     out_dir.mkdir(parents=True, exist_ok=True)
     src_arg = ex.rel_path
 
     if export_type == "repo":
-        write_build_scripts_for_repo_or_freestanding(out_dir, sdk, board, ex, "repo", jobs=jobs)
+        write_build_scripts_for_repo_or_freestanding(
+            out_dir, sdk, board, ex, "repo", jobs=jobs, build_config=build_config
+        )
         write_vscode_compat_files(out_dir, sdk, board, ex, "repo")
-        write_help_script(out_dir, sdk, board, ex, "repo", jobs=jobs, jlink_path=jlink_path)
+        write_help_script(
+            out_dir, sdk, board, ex, "repo", jobs=jobs, jlink_path=jlink_path, build_config=build_config
+        )
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "repo")
         return True
@@ -4607,9 +3950,13 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
         if rc != 0:
             print(f"\n[错误] west export_app 失败 (退出码 {rc})。")
             return False
-        write_build_scripts_for_repo_or_freestanding(out_dir, sdk, board, ex, "freestanding", jobs=jobs)
+        write_build_scripts_for_repo_or_freestanding(
+            out_dir, sdk, board, ex, "freestanding", jobs=jobs, build_config=build_config
+        )
         write_vscode_compat_files(out_dir, sdk, board, ex, "freestanding")
-        write_help_script(out_dir, sdk, board, ex, "freestanding", jobs=jobs, jlink_path=jlink_path)
+        write_help_script(
+            out_dir, sdk, board, ex, "freestanding", jobs=jobs, jlink_path=jlink_path, build_config=build_config
+        )
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "freestanding")
         return True
@@ -4634,13 +3981,13 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             "--toolchain",
             "armgcc",
             "--config",
-            "debug",
+            build_config,
             f"-o=-j{jobs}",
         ]
         if ex.core_id:
             west_argv.extend(["--", f"-Dcore_id={ex.core_id}"])
 
-        print(f"\n>>> 在目标目录原地调用 west Python API 生成 standalone 工程 (并行度=-j{jobs}):")
+        print(f"\n>>> 在目标目录原地调用 west Python API 生成 standalone 工程 (并行度=-j{jobs}, config={build_config}):")
         print(f"    (cwd={sdk.mcuxsdk_dir}) west {' '.join(west_argv)}\n")
         try:
             rc = run_west_api(west_argv, cwd=sdk.mcuxsdk_dir, env=env)
@@ -4664,7 +4011,9 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
 
         enhance_standalone_scripts(out_dir, jobs=jobs)
         write_vscode_compat_files(out_dir, sdk, board, ex, "standalone")
-        write_help_script(out_dir, sdk, board, ex, "standalone", jobs=jobs, jlink_path=jlink_path)
+        write_help_script(
+            out_dir, sdk, board, ex, "standalone", jobs=jobs, jlink_path=jlink_path, build_config=build_config
+        )
         write_default_gitignore(out_dir)
         init_git_repo(out_dir, sdk, board, ex, "standalone")
         return True
@@ -5047,6 +4396,8 @@ def format_export_command(plan: ExportPlan) -> str:
     ]
     if plan.example.core_id:
         parts.extend(["--core", _quote_cli_arg(plan.example.core_id)])
+    if plan.build_config and plan.build_config != "debug":
+        parts.extend(["--config", _quote_cli_arg(plan.build_config)])
     parts.extend(
         [
             "--type",
@@ -5069,12 +4420,12 @@ def _execute_export_with_summary(plan: ExportPlan, cfg: AppConfig) -> int:
     if not ok:
         return 1
 
-    help_file = "help.bat" if IS_WINDOWS else "help.sh"
-    help_cmd = f'cd /d "{plan.out_dir}" && help.bat' if IS_WINDOWS else f'cd "{plan.out_dir}" && ./help.sh'
+    cd_prefix = f'cd /d "{plan.out_dir}"' if IS_WINDOWS else f'cd "{plan.out_dir}"'
+    help_cmd = f"{cd_prefix} && mcx-cli info"
     print("\n" + "=" * 72)
     print("导出成功！")
     print(f"  工程目录 : {plan.out_dir}")
-    print(f"  帮助脚本 : {plan.out_dir / help_file}")
+    print(f"  工程配置 : {plan.out_dir / '.mcx-project.json'}")
     print(f"  帮助文档 : {plan.out_dir / 'help.md'}")
     if IS_WINDOWS and (
         shutil.which("arm-none-eabi-objcopy") is None
@@ -5090,7 +4441,7 @@ def _execute_export_with_summary(plan: ExportPlan, cfg: AppConfig) -> int:
             else:
                 print(f'  PowerShell: $env:PATH = "{tc_win}\\bin;$env:PATH"')
                 print(f'  CMD       : set "PATH={tc_win}\\bin;%PATH%"')
-            print("  (也可直接运行 help.bat --bin / help.bat --size，脚本会自动探测并临时注入)")
+            print("  (也可直接运行 mcx-cli bin / mcx-cli size，命令会自动探测并临时注入)")
     print(f"\n快捷进入并查看编译/烧录说明:")
     print(f"  {help_cmd}")
     print("\n一键导出指令 (可直接复制复现):")
@@ -5105,6 +4456,7 @@ def run_export(
     sdk_arg: Optional[str] = None,
     core_id: Optional[str] = None,
     export_type: str = "standalone",
+    build_config: Optional[str] = None,
     out_dir_arg: Optional[str] = None,
     jobs: Optional[int] = None,
     refresh: bool = False,
@@ -5176,6 +4528,10 @@ def run_export(
         return 1
 
     chosen_ex = matches[0]
+    avail_configs = discover_build_configs(chosen_sdk, chosen_board, chosen_ex)
+    eff_config = build_config.strip() if build_config and build_config.strip() else (
+        "debug" if "debug" in avail_configs else avail_configs[0]
+    )
     out_dir = (
         normalize_user_path(out_dir_arg).resolve()
         if out_dir_arg
@@ -5197,6 +4553,7 @@ def run_export(
         export_type=export_type,
         out_dir=out_dir,
         jobs=eff_jobs,
+        build_config=eff_config,
     )
     return _execute_export_with_summary(plan, cfg)
 
@@ -5391,6 +4748,11 @@ def main() -> int:
         help="导出工程类型 (默认: standalone)",
     )
     export_parser.add_argument(
+        "--config",
+        default=None,
+        help="可选：编译配置名称 (如 debug / release / flexspi_nor_debug，默认优先 debug)",
+    )
+    export_parser.add_argument(
         "-o",
         "--out",
         default=None,
@@ -5415,7 +4777,146 @@ def main() -> int:
         help="允许覆盖/复用已存在的非空目标目录",
     )
 
+    subparsers.add_parser(
+        "info",
+        help="查看当前导出工程全量帮助、编译与 J-Link 烧录指令（仅导出工程目录内可用）",
+    )
+    size_parser = subparsers.add_parser(
+        "size",
+        help="查看当前导出工程 ELF 的 Flash / RAM 占用（仅导出工程目录内可用）",
+    )
+    size_parser.add_argument(
+        "--elf",
+        default=None,
+        help="可选：手动指定 ELF 文件路径",
+    )
+    bin_parser = subparsers.add_parser(
+        "bin",
+        help="将当前导出工程 ELF 转换为 BIN 文件（仅导出工程目录内可用）",
+    )
+    bin_parser.add_argument(
+        "--elf",
+        default=None,
+        help="可选：手动指定 ELF 文件路径",
+    )
+    jlink_parser = subparsers.add_parser(
+        "jlink",
+        help="生成/更新 flash.jlink 并打印 J-Link 调用指令（仅导出工程目录内可用）",
+    )
+    jlink_parser.add_argument(
+        "--sn",
+        default=None,
+        help="指定 J-Link 序列号并保存到 .jlink_sn",
+    )
+    jlink_parser.add_argument(
+        "--reset-sn",
+        action="store_true",
+        help="清除已绑定的 .jlink_sn",
+    )
+    jlink_parser.add_argument(
+        "--elf",
+        default=None,
+        help="可选：手动指定 ELF 文件路径",
+    )
+    flash_parser = subparsers.add_parser(
+        "flash",
+        help="使用 J-Link 烧录当前导出工程 ELF（支持 S/N 自动绑定与回退）",
+    )
+    flash_parser.add_argument(
+        "--sn",
+        default=None,
+        help="指定 J-Link 序列号",
+    )
+    flash_parser.add_argument(
+        "--reset-sn",
+        action="store_true",
+        help="清除已绑定的 .jlink_sn",
+    )
+    flash_parser.add_argument(
+        "--elf",
+        default=None,
+        help="可选：手动指定 ELF 文件路径",
+    )
+    set_sdk_parser = subparsers.add_parser(
+        "set-sdk",
+        help="更换 repo / freestanding 导出工程绑定的 SDK 路径",
+    )
+    set_sdk_parser.add_argument(
+        "sdk_path",
+        help="新的 SDK 根目录或 mcuxsdk 目录路径",
+    )
+    build_parser = subparsers.add_parser(
+        "build",
+        help="编译当前工程（已有 build.ninja 时自动增量 ninja，加 --reconfigure 强制重配 CMake）",
+    )
+    build_parser.add_argument(
+        "build_type",
+        nargs="?",
+        default=None,
+        help="编译配置名称 (如 debug / release / all / flexspi_nor_debug，默认使用导出配置)",
+    )
+    build_parser.add_argument(
+        "-j",
+        "--jobs",
+        dest="build_jobs",
+        type=int,
+        default=None,
+        help="可选：覆盖并行编译线程数 -j",
+    )
+    build_parser.add_argument(
+        "-r",
+        "--reconfigure",
+        action="store_true",
+        help="强制重新运行构建脚本 / CMake configure（跳过已有 build.ninja 的快速增量编译）",
+    )
+    subparsers.add_parser(
+        "clean",
+        help="清理当前导出工程的构建产物（仅导出工程目录内可用）",
+    )
+
     args = parser.parse_args()
+
+    if args.command in ("info", "size", "bin", "jlink", "flash", "set-sdk", "build", "clean"):
+        try:
+            meta = load_project_meta()
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 1
+        cfg = load_config()
+        if args.command == "info":
+            return cmd_info(meta, config_jlink_path=cfg.jlink_path, armgcc_dir=detect_armgcc_dir())
+        if args.command == "size":
+            return cmd_size(meta, armgcc_dir=detect_armgcc_dir(), elf_arg=args.elf)
+        if args.command == "bin":
+            return cmd_bin(meta, armgcc_dir=detect_armgcc_dir(), elf_arg=args.elf)
+        if args.command == "jlink":
+            return cmd_jlink(
+                meta,
+                config_jlink_path=cfg.jlink_path,
+                sn=args.sn,
+                reset_sn=args.reset_sn,
+                elf_arg=args.elf,
+            )
+        if args.command == "flash":
+            return cmd_flash(
+                meta,
+                config_jlink_path=cfg.jlink_path,
+                sn=args.sn,
+                reset_sn=args.reset_sn,
+                elf_arg=args.elf,
+            )
+        if args.command == "set-sdk":
+            return cmd_set_sdk(meta, args.sdk_path, normalize_user_path)
+        if args.command == "build":
+            eff_build_jobs = args.build_jobs if args.build_jobs is not None else args.jobs
+            return cmd_build(
+                meta,
+                build_type=args.build_type,
+                jobs=eff_build_jobs,
+                reconfigure=args.reconfigure,
+                armgcc_dir=detect_armgcc_dir(),
+            )
+        return cmd_clean(meta)
 
     if args.command == "init":
         init_jobs = args.init_jobs if args.init_jobs is not None else args.jobs
@@ -5448,6 +4949,7 @@ def main() -> int:
             sdk_arg=args.sdk,
             core_id=args.core,
             export_type=args.export_type,
+            build_config=args.config,
             out_dir_arg=args.out,
             jobs=export_jobs,
             refresh=args.refresh,
