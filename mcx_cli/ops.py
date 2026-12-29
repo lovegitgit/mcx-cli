@@ -326,6 +326,7 @@ def cmd_info(
     lines.extend(
         [
             f"    mcx-cli build [{build_usage}] [-j N] [--reconfigure] # 智能编译 (已有 build.ninja 直接调 ninja)",
+            "    mcx-cli mem [start|stop|status]    # 后台启动/停止/查看 Flash/RAM Web 编辑器 (127.0.0.1:9000)",
             "    mcx-cli clean                      # 清理构建产物",
             "",
             "[1] 工程信息:",

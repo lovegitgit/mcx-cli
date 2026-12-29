@@ -37,6 +37,7 @@ import yaml
 from west.app.main import WestApp
 from west.version import __version__ as WEST_VERSION
 
+from mcx_cli.mem_tui import cmd_mem
 from mcx_cli.ops import (
     cmd_bin,
     cmd_build,
@@ -47,7 +48,7 @@ from mcx_cli.ops import (
     cmd_set_sdk,
     cmd_size,
 )
-from mcx_cli.project import ProjectMeta, load_project_meta, write_project_meta
+from mcx_cli.project import ProjectMeta, load_project_meta, migrate_project_dir, write_project_meta
 from mcx_cli.utils import IS_WINDOWS, is_wsl, wsl_to_win_path
 
 DEFAULT_SDK_PATH = Path("D:/NXP/mcuxpresso-sdk") if IS_WINDOWS else Path("/mnt/d/NXP/mcuxpresso-sdk")
@@ -3759,6 +3760,7 @@ def write_default_gitignore(out_dir: Path) -> None:
             "build_log.txt",
             "flash.jlink",
             ".jlink_sn",
+            "*.ld.bak",
             "",
             "# Compiled intermediates & firmware outputs (any depth; never ignore prebuilt *.a libraries)",
             "*.o",
@@ -4873,8 +4875,178 @@ def main() -> int:
         "clean",
         help="清理当前导出工程的构建产物（仅导出工程目录内可用）",
     )
+    mem_parser = subparsers.add_parser(
+        "mem",
+        help="查看/编辑当前导出工程的 Flash/RAM 内存布局 (.ld)，默认后台启动 Web GUI（支持 start/stop/status）",
+    )
+    mem_parser.add_argument(
+        "mem_target",
+        nargs="?",
+        default=None,
+        help="可选：子命令 start|stop|status，或直接指定 .ld 链接脚本路径（默认 start）",
+    )
+    mem_parser.add_argument(
+        "ld_path",
+        nargs="?",
+        default=None,
+        help="可选：手动指定 .ld 链接脚本路径（例如: mcx-cli mem start path/to/file.ld）",
+    )
+    mem_parser.add_argument(
+        "--check",
+        dest="mem_check",
+        action="store_true",
+        help="非交互输出当前 Flash/RAM 分区布局与合法性校验报告",
+    )
+    mem_parser.add_argument(
+        "-f",
+        "--file",
+        dest="mem_file",
+        default=None,
+        help="可选：显式指定要查看或编辑的 .ld 文件路径",
+    )
+    mem_parser.add_argument(
+        "--tui",
+        dest="mem_tui",
+        action="store_true",
+        help="使用终端 curses 界面而非网页编辑器",
+    )
+    mem_parser.add_argument(
+        "--port",
+        dest="mem_port",
+        type=int,
+        default=None,
+        help="可选：指定本地网页服务端口（默认 9000，被占用时自动顺延）",
+    )
+    mem_parser.add_argument(
+        "--all",
+        dest="mem_stop_all",
+        action="store_true",
+        help="配合 stop 使用：停止全部运行中的 Memory Layout Web GUI 实例",
+    )
+    mem_parser.add_argument(
+        "--foreground",
+        dest="mem_foreground",
+        action="store_true",
+        help="在前台阻塞运行网页服务（Ctrl+C 结束）",
+    )
+    mem_parser.add_argument(
+        "--open",
+        dest="mem_open",
+        action="store_true",
+        help="启动时尝试自动打开浏览器（默认不自动打开，仅打印 URL）",
+    )
+    mem_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    mem_parser.add_argument(
+        "--serve-internal",
+        dest="mem_serve_internal",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    mem_parser.add_argument(
+        "--ready-file",
+        dest="mem_ready_file",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    migrate_parser = subparsers.add_parser(
+        "migrate",
+        help="为旧版 mcx-cli 导出的工程生成 .mcx-project.json，兼容新版所有工程子命令",
+    )
+    migrate_parser.add_argument(
+        "project_dir",
+        nargs="?",
+        default=None,
+        help="可选：要迁移的旧工程目录（默认当前目录）",
+    )
+    migrate_parser.add_argument(
+        "--sdk",
+        default=None,
+        help="可选：手动指定当前机器的 SDK 根目录或 mcuxsdk 目录",
+    )
+    migrate_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="若已存在 .mcx-project.json，强制重新识别并覆写",
+    )
+    migrate_parser.add_argument(
+        "--clean-legacy",
+        action="store_true",
+        help="迁移后顺便删除旧版 help.sh / help.bat 脚本",
+    )
 
     args = parser.parse_args()
+
+    if args.command == "migrate":
+        cfg = load_config()
+        target_dir = normalize_user_path(args.project_dir) if args.project_dir else Path.cwd()
+        sdk_ovr = normalize_user_path(args.sdk) if args.sdk else None
+        try:
+            meta, created, removed = migrate_project_dir(
+                target_dir,
+                sdk_override=sdk_ovr,
+                force=args.force,
+                clean_legacy=args.clean_legacy,
+                default_jobs=cfg.default_jobs,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 1
+
+        if not created:
+            print(f"[提示] 工程已存在 {meta.root / '.mcx-project.json'}（如需重新生成请加 --force）。")
+            return 0
+
+        print(f">>> 已生成工程元数据: {meta.root / '.mcx-project.json'}")
+        print(f"    SDK        : {meta.sdk_name or '-'} ({meta.sdk_version or '-'})")
+        print(f"    SDK 路径   : {meta.sdk_path or '-'}")
+        print(f"    Board/Core : {meta.board or '-'}{' / ' + meta.core_id if meta.core_id else ''}")
+        print(f"    Example    : {meta.example_name or '-'} ({meta.example_rel_path or '-'})")
+        print(f"    导出模式   : {meta.export_type} | 默认配置: {meta.default_build_config}")
+        print(f"    ELF / JLink: {meta.elf_name or '-'} | {meta.jlink_device or '-'}")
+        if removed:
+            print(f">>> 已清理旧版脚本: {', '.join(p.name for p in removed)}")
+        print("\n现在可直接在工程目录运行:")
+        print("  mcx-cli info  |  mcx-cli mem  |  mcx-cli build  |  mcx-cli flash")
+        return 0
+
+    if args.command == "mem":
+        mem_target = args.mem_target
+        if mem_target in ("start", "stop", "status"):
+            mem_action = mem_target
+            mem_explicit_ld = args.mem_file or args.ld_path
+        else:
+            mem_action = "start"
+            mem_explicit_ld = args.mem_file or mem_target or args.ld_path
+
+        try:
+            mem_meta: Optional[ProjectMeta] = load_project_meta()
+        except FileNotFoundError as exc:
+            if mem_action in ("status", "stop"):
+                mem_meta = None
+            else:
+                print(f"[错误] {exc}", file=sys.stderr)
+                return 1
+        except ValueError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 1
+
+        return cmd_mem(
+            mem_meta,
+            action=mem_action,
+            check_only=args.mem_check,
+            explicit_ld=mem_explicit_ld,
+            use_tui=args.mem_tui,
+            port=args.mem_port,
+            open_browser=bool(args.mem_open and not args.no_browser),
+            foreground=args.mem_foreground,
+            stop_all=args.mem_stop_all,
+            serve_internal=args.mem_serve_internal,
+            ready_file=args.mem_ready_file,
+        )
 
     if args.command in ("info", "size", "bin", "jlink", "flash", "set-sdk", "build", "clean"):
         try:

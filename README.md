@@ -153,6 +153,8 @@ mcx-cli bin              # 将当前 ELF 转换为 BIN 文件
 mcx-cli jlink            # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
 mcx-cli flash            # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
 mcx-cli set-sdk <PATH>   # 更新 repo / freestanding 工程绑定的 SDK 路径（支持跨机器拷贝）
+mcx-cli mem [start|stop|status] # 后台启动/查看/停止 127.0.0.1:9000 网页可视化编辑器（支持 --port N / --tui / --check）
+mcx-cli migrate          # 将旧版 mcx-cli 导出的工程迁移至 .mcx-project.json 体系
 ```
 
 > 以上子命令通过向上查找 `.mcx-project.json` 定位当前工程，**仅在导出工程目录内可用**；未安装 `mcx-cli` 的机器仍可直接运行 `build_debug.sh` / `build_debug.bat`、`build_release` 与 `clean` 脚本独立编译。
@@ -178,6 +180,9 @@ mcx-cli/
 │   ├── utils.py             # 跨平台与 WSL2/Windows 路径转换公共辅助函数
 │   ├── project.py           # 导出工程元数据 (.mcx-project.json) 读写与 SDK 路径更新
 │   ├── ops.py               # 工程级跨平台命令实现 (info/size/bin/jlink/flash/set-sdk/build/clean)
+│   ├── linker.py            # 链接脚本 (.ld) 解析、SDK 硬件边界校验与安全写回引擎
+│   ├── mem_web.py           # 本地 Web GUI Flash/RAM 可视化点击编辑器 (mcx-cli mem 默认界面)
+│   ├── mem_tui.py           # Flash/RAM 内存布局检查与 curses 交互备选界面 (--tui / --check)
 │   └── cli.py               # 主程序（CLI/TUI、SQLite 索引、双平台导出与构建脚本生成）
 ├── scripts/
 │   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）
