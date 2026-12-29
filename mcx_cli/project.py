@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -101,8 +102,15 @@ def load_project_meta(start_dir: Optional[Path] = None) -> ProjectMeta:
     """Load and parse .mcx-project.json from the current or enclosing project directory."""
     root = find_project_root(start_dir)
     if root is None:
+        cur = (start_dir or Path.cwd()).resolve()
+        has_legacy = any(
+            (d / fname).is_file()
+            for d in (cur, *cur.parents)
+            for fname in ("help.md", "help.sh", "help.bat", "build_debug.sh", "build_debug.bat")
+        )
+        hint = "（如为旧版 mcx-cli 导出工程，请先运行: mcx-cli migrate）" if has_legacy else ""
         raise FileNotFoundError(
-            "当前目录不是 mcx-cli 导出的工程目录（未找到 .mcx-project.json）。"
+            f"当前目录不是 mcx-cli 导出的工程目录（未找到 .mcx-project.json）。{hint}"
         )
     meta_file = root / PROJECT_META_FILENAME
     raw = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -212,3 +220,266 @@ def update_build_scripts_sdk(
         updated.append(build_bat)
 
     return updated
+
+
+def _basename_any(path_str: str) -> str:
+    s = path_str.strip().replace("\\", "/")
+    return s.rsplit("/", 1)[-1] if s else ""
+
+
+def _infer_default_build_config(project_dir: Path) -> str:
+    for cfg in ("debug", "release"):
+        if (project_dir / f"build_{cfg}.sh").is_file() or (project_dir / f"build_{cfg}.bat").is_file():
+            return cfg
+    for ext in ("sh", "bat"):
+        for p in sorted(project_dir.glob(f"build_*.{ext}")):
+            stem = p.stem[len("build_") :]
+            if stem and stem != "all":
+                return stem
+    return "debug"
+
+
+def infer_legacy_project_meta(
+    project_dir: Path,
+    sdk_override: Optional[Path] = None,
+    default_jobs: int = 10,
+) -> ProjectMeta:
+    """Infer ProjectMeta from legacy help.md / help.sh / help.bat / build_debug.* / CMakeLists.txt."""
+    root = project_dir.resolve()
+    board = ""
+    core_id = ""
+    example_name = ""
+    example_rel_path = ""
+    export_type = ""
+    sdk_name = ""
+    sdk_version = ""
+    sdk_path = ""
+    sdk_mcuxsdk_dir = ""
+    elf_name = ""
+    bin_name = ""
+    jlink_device = ""
+    jobs = max(1, default_jobs)
+
+    # 1. Parse help.md if available
+    help_md = root / "help.md"
+    if help_md.is_file():
+        md_txt = help_md.read_text(encoding="utf-8", errors="ignore")
+        m_sdk = re.search(r"\|\s*\*\*SDK\*\*\s*\|\s*`([^`]+)`\s*(?:\(([^)]+)\))?", md_txt)
+        if m_sdk:
+            sdk_name = m_sdk.group(1).strip()
+            if m_sdk.group(2):
+                sdk_version = m_sdk.group(2).strip()
+        m_sdkp = re.search(r"\|\s*\*\*SDK 路径\*\*\s*\|\s*`([^`]+)`", md_txt)
+        if m_sdkp:
+            sdk_path = m_sdkp.group(1).strip()
+        m_brd = re.search(r"\|\s*\*\*Board\*\*\s*\|\s*`([^`]+)`\s*(?:\(`([^`]+)`\))?", md_txt)
+        if m_brd:
+            board = m_brd.group(1).strip()
+            if m_brd.group(2) and m_brd.group(2).strip() != "single-core":
+                core_id = m_brd.group(2).strip()
+        m_ex = re.search(r"\|\s*\*\*Example\*\*\s*\|\s*`([^`]+)`\s*(?:\(`([^`]+)`\))?", md_txt)
+        if m_ex:
+            example_name = m_ex.group(1).strip()
+            if m_ex.group(2):
+                example_rel_path = m_ex.group(2).strip().replace("\\", "/")
+        m_typ = re.search(r"\|\s*\*\*导出模式\*\*\s*\|\s*`([^`]+)`", md_txt)
+        if m_typ:
+            export_type = m_typ.group(1).strip()
+        m_elf = re.search(r"\|\s*\*\*预期 ELF[^|]*\*\*\s*\|\s*`([^`]+)`", md_txt)
+        if m_elf:
+            elf_name = _basename_any(m_elf.group(1))
+        m_bin = re.search(r"\|\s*\*\*预期 BIN[^|]*\*\*\s*\|\s*`([^`]+)`", md_txt)
+        if m_bin:
+            bin_name = _basename_any(m_bin.group(1))
+        m_jdev = re.search(r"##\s*4\.\s*J-Link\s*烧录（目标设备\s*`([^`]+)`）", md_txt)
+        if m_jdev:
+            jlink_device = m_jdev.group(1).strip()
+
+    # 2. Parse legacy help.sh / help.bat
+    for helper_name in ("help.sh", "help.bat"):
+        hpath = root / helper_name
+        if not hpath.is_file():
+            continue
+        htxt = hpath.read_text(encoding="utf-8", errors="ignore")
+        if not jlink_device:
+            mj = re.search(r'(?m)^(?:set\s+")?JLINK_DEVICE="([^"\r\n]+)"', htxt)
+            if not mj:
+                mj = re.search(r'(?m)^set\s+"JLINK_DEVICE=([^"\r\n]+)"', htxt)
+            if mj:
+                jlink_device = mj.group(1).strip()
+        if not elf_name:
+            me = re.search(r'(?m)^(?:set\s+"?)?DEFAULT_ELF=(?:"?)([^"\r\n]+)', htxt)
+            if me:
+                elf_name = _basename_any(me.group(1))
+        if not bin_name:
+            mb = re.search(r'(?m)^(?:set\s+"?)?DEFAULT_BIN=(?:"?)([^"\r\n]+)', htxt)
+            if mb:
+                bin_name = _basename_any(mb.group(1))
+        if not sdk_name:
+            ms = re.search(r"(?m)^\s*SDK\s*:\s*([^\s(]+)(?:\s*\(([^)]+)\))?", htxt)
+            if ms:
+                sdk_name = ms.group(1).strip()
+                if ms.group(2) and not sdk_version:
+                    sdk_version = ms.group(2).strip()
+        if not sdk_path:
+            msp = re.search(r"(?m)^\s*SDK 路径\s*:\s*(.+)$", htxt)
+            if msp:
+                sdk_path = msp.group(1).strip()
+        if not board:
+            mbd = re.search(r"(?m)^\s*Board\s*:\s*([^\s(]+)(?:\s*\(core_id=([^)]+)\))?", htxt)
+            if mbd:
+                board = mbd.group(1).strip()
+                if mbd.group(2) and not core_id:
+                    core_id = mbd.group(2).strip()
+        if not example_name:
+            mex = re.search(r"(?m)^\s*Example\s*:\s*([^\s(]+)(?:\s*\(([^)]+)\))?", htxt)
+            if mex:
+                example_name = mex.group(1).strip()
+                if mex.group(2) and not example_rel_path:
+                    example_rel_path = mex.group(2).strip().replace("\\", "/")
+        if not export_type:
+            mty = re.search(r"(?m)^\s*导出模式\s*:\s*(\S+)", htxt)
+            if mty:
+                export_type = mty.group(1).strip()
+
+    # 3. Parse build_debug.sh / build_debug.bat
+    for bname in ("build_debug.sh", "build_debug.bat"):
+        bpath = root / bname
+        if not bpath.is_file():
+            continue
+        btxt = bpath.read_text(encoding="utf-8", errors="ignore")
+        if not sdk_path:
+            mr = re.search(r'(?m)^SDK_ROOT="([^"\r\n]+)"', btxt)
+            if mr:
+                sdk_path = mr.group(1).strip()
+        if not sdk_mcuxsdk_dir:
+            md = re.search(r'(?m)^(?:set\s+")?SDK_DIR="([^"\r\n]+)"', btxt)
+            if not md:
+                md = re.search(r'(?m)^set\s+"SDK_DIR=([^"\r\n]+)"', btxt)
+            if md:
+                sdk_mcuxsdk_dir = md.group(1).strip()
+        if not board:
+            mb = re.search(r'(?m)^(?:set\s+")?BOARD="([^"\r\n]+)"', btxt)
+            if not mb:
+                mb = re.search(r'(?m)^set\s+"BOARD=([^"\r\n]+)"', btxt)
+            if mb:
+                board = mb.group(1).strip()
+        if not core_id:
+            mc = re.search(r'(?m)^CORE_ID="([^"\r\n]*)"', btxt)
+            if mc:
+                core_id = mc.group(1).strip()
+            else:
+                mcd = re.search(r"-Dcore_id=([A-Za-z0-9_]+)", btxt)
+                if mcd:
+                    core_id = mcd.group(1).strip()
+        if not example_rel_path:
+            mrel = re.search(r'\$\{SDK_DIR\}/([^\s"]+)', btxt) or re.search(r'%SDK_DIR%\\([^\s"]+)', btxt)
+            if mrel:
+                example_rel_path = mrel.group(1).strip().replace("\\", "/")
+        mj = re.search(r'MCX_CLI_JOBS:-(\d+)', btxt) or re.search(r'(?m)^set\s+"JOBS=(\d+)"', btxt)
+        if mj:
+            jobs = max(1, int(mj.group(1)))
+
+    # 4. Fallback from CMakeLists.txt & directory name
+    cmake_file = root / "CMakeLists.txt"
+    proj_token = ""
+    if cmake_file.is_file():
+        ctxt = cmake_file.read_text(encoding="utf-8", errors="ignore")
+        mp = re.search(r"(?i)set\s*\(\s*MCUX_SDK_PROJECT_NAME\s+([A-Za-z0-9_.-]+)", ctxt)
+        if not mp:
+            mp = re.search(r"(?i)^\s*project\s*\(\s*([A-Za-z0-9_.-]+)", ctxt, re.MULTILINE)
+        if mp:
+            proj_token = mp.group(1).strip()
+            if not example_name:
+                example_name = proj_token
+
+    if not export_type:
+        dname = root.name.lower()
+        if dname.endswith("_sta"):
+            export_type = "standalone"
+        elif dname.endswith("_fs"):
+            export_type = "freestanding"
+        elif dname.endswith("_rp"):
+            export_type = "repo"
+        elif cmake_file.is_file() and not sdk_mcuxsdk_dir:
+            export_type = "standalone"
+        else:
+            export_type = "repo"
+
+    if not elf_name:
+        base = proj_token or example_name or root.name
+        elf_name = f"{base}.elf"
+    srec_name = f"{Path(elf_name).stem}.srec" if elf_name else ""
+    if not bin_name and elf_name:
+        bin_name = f"{Path(elf_name).stem}.bin"
+
+    # Resolve/override SDK paths
+    if sdk_override is not None:
+        new_root, new_mcux = resolve_sdk_paths(sdk_override)
+        sdk_path = str(new_root)
+        sdk_mcuxsdk_dir = str(new_mcux)
+        if not sdk_name:
+            sdk_name = new_root.name
+    else:
+        if sdk_path and not sdk_mcuxsdk_dir:
+            cand = Path(sdk_path) / "mcuxsdk"
+            if cand.is_dir():
+                sdk_mcuxsdk_dir = str(cand)
+        elif sdk_mcuxsdk_dir and not sdk_path:
+            sdk_path = str(Path(sdk_mcuxsdk_dir).parent)
+
+    return ProjectMeta(
+        root=root,
+        export_type=export_type,
+        board=board,
+        core_id=core_id,
+        example_name=example_name,
+        example_rel_path=example_rel_path,
+        sdk_name=sdk_name,
+        sdk_version=sdk_version,
+        sdk_path=sdk_path,
+        sdk_mcuxsdk_dir=sdk_mcuxsdk_dir,
+        elf_name=elf_name,
+        bin_name=bin_name,
+        srec_name=srec_name,
+        jlink_device=jlink_device,
+        default_jobs=jobs,
+        default_build_config=_infer_default_build_config(root),
+        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+def migrate_project_dir(
+    project_dir: Path,
+    sdk_override: Optional[Path] = None,
+    force: bool = False,
+    clean_legacy: bool = False,
+    default_jobs: int = 10,
+) -> Tuple[ProjectMeta, bool, List[Path]]:
+    """Generate .mcx-project.json for a legacy mcx-cli project directory."""
+    if not project_dir.is_dir():
+        raise FileNotFoundError(f"目录不存在: {project_dir}")
+
+    root = project_dir.resolve()
+    markers = ("help.md", "help.sh", "help.bat", "build_debug.sh", "build_debug.bat", "CMakeLists.txt")
+    if not any((root / m).is_file() for m in markers):
+        raise ValueError(
+            f"目录 {root} 不包含 help.md / build_debug.* / CMakeLists.txt，无法识别为 mcx-cli 导出工程。"
+        )
+
+    meta_file = root / PROJECT_META_FILENAME
+    if meta_file.is_file() and not force:
+        return load_project_meta(root), False, []
+
+    meta = infer_legacy_project_meta(root, sdk_override=sdk_override, default_jobs=default_jobs)
+    write_project_meta(root, meta)
+
+    removed: List[Path] = []
+    if clean_legacy:
+        for legacy in ("help.sh", "help.bat"):
+            lp = root / legacy
+            if lp.is_file():
+                lp.unlink()
+                removed.append(lp)
+
+    return meta, True, removed
