@@ -195,4 +195,4 @@ set "ARMGCC_DIR=C:\Users\<用户名>\.mcuxpressotools\arm-gnu-toolchain-14.2.rel
 set "PATH=%ARMGCC_DIR%\bin;%PATH%"
 ```
 
-> 工程生成的 `build_debug.bat` / `help.bat` 会在检测到工具链命令不在当前 `PATH` 时，自动尝试探测 `%USERPROFILE%\.mcuxpressotools\arm-gnu-toolchain-*` 并临时注入 `%ARMGCC_DIR%\bin`。
+> 工程生成的 `build_debug.bat` 以及 `mcx-cli size` / `mcx-cli bin` 会在检测到工具链命令不在当前 `PATH` 时，自动尝试探测 `%USERPROFILE%\.mcuxpressotools\arm-gnu-toolchain-*` 并临时注入 `%ARMGCC_DIR%\bin`。

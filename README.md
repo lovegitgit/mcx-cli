@@ -2,7 +2,7 @@
 
 `mcx-cli` 是一个跨平台（**Linux / WSL2 & Windows**）的 NXP MCUXpresso SDK 命令行交互式工程检索、导出与构建辅助工具。它通过终端 TUI 快速完成 SDK 扫描、Board/Example 检索与工程导出，摆脱大型 IDE 启动与索引卡顿，并自动生成对应平台的编译脚本、烧录辅助脚本、VS Code 兼容配置与干净的 Git 基线。
 
-> 编译工具链与底层环境部署请参考：[ENV_SETUP.md](ENV_SETUP.md)
+> **底层环境部署**：Linux / WSL2 可直接运行 `mcx-cli setup-env --dry-run` 预览或一键部署编译工具链；Windows 使用 MCUXpresso Installer 安装工具链后按提示配置 `ARMGCC_DIR` 与 `PATH` 即可。
 
 ---
 
@@ -10,8 +10,8 @@
 
 - **双平台原生支持（Windows + Linux/WSL2）**：
   - 安装 `mcx-cli` wheel 后在 Linux 与 Windows 均可直接运行。
-  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`help.sh` 与 `help.md`（支持 Linux `JLinkExe` 和 WSL2 调用 Windows `JLink.exe`）。
-  - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`help.bat` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
+  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`.mcx-project.json` 与 `help.md`（通过 `mcx-cli` 统一提供工程子命令，支持 Linux `JLinkExe` 和 WSL2 调用 Windows `JLink.exe`）。
+  - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`.mcx-project.json` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
 - **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
 - **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64），内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
 - **三种导出模式 & 清晰目录命名**：自动按 `<board>_<example>_<type>` 命名默认输出目录：
@@ -136,41 +136,33 @@ mcx-cli init --theme auto
 
 Linux / WSL2 依次检查 `JLINK_EXE`、`PATH` 中的 Commander、`jlink_path` 和 `~/.bashrc` 中的 `alias jlink`。仅解析直接指向 `JLink.exe` 或 `JLinkExe` 的绝对路径，不执行 Shell 配置。WSL2 还会查找 Windows 的 SEGGER 安装目录。不会将 OpenJDK 的 `/usr/bin/jlink` 当作 Commander。
 
-如果 SDK 也未提供设备名，`--jlink` 和 `--flash` 会停止并显示 [NXP 开发板文档](https://mcuxpresso.nxp.com/mcuxsdk/latest/boards/index.html)。更换 J-Link 版本后，重新导出工程可按新版本的设备列表重新匹配。
+如果 SDK 也未提供设备名，`mcx-cli jlink` 和 `mcx-cli flash` 会停止并显示 [NXP 开发板文档](https://mcuxpresso.nxp.com/mcuxsdk/latest/boards/index.html)。更换 J-Link 版本后，重新导出工程可按新版本的设备列表重新匹配。
 
-`--flash` 使用 `loadfile` 加载当前 ELF，不执行整片擦除。BLE / Wi-Fi 例程所需的无线固件请按帮助中列出的 SDK 文档单独确认和烧录。
+`mcx-cli flash` 使用 `loadfile` 加载当前 ELF，不执行整片擦除。BLE / Wi-Fi 例程所需的无线固件请按帮助中列出的 SDK 文档单独确认和烧录。
 
-进入导出目录（以 `<board>_<example>_sta` 为例）：
+进入导出目录（或其任意子目录，以 `<board>_<example>_sta` 为例）：
 
-### Linux / WSL2
+### 通用 `mcx-cli` 工程子命令（Windows / Linux / WSL2）
 
 ```bash
-./build_debug.sh         # 编译 Debug 版本（支持 -j N 覆盖并行度）
-./build_release.sh       # 编译 Release 版本
-./clean.sh               # 清理构建产物
-
-./help.sh                # 查看工程信息、J-Link 烧录命令与开发板文档
-./help.sh --size         # 查看 Flash / RAM 占用汇总及各段大小
-./help.sh --bin          # 将当前 ELF 转换为 BIN 文件
-./help.sh --jlink        # 一键生成 flash.jlink 烧录脚本并提示调用指令
-./help.sh --flash        # 生成 flash.jlink 并直接调用 J-Link 烧录 (WSL2 自动跨系统调用 Windows JLink.exe)
+mcx-cli info             # 查看工程信息、编译方法、J-Link 烧录命令与开发板文档
+mcx-cli build            # 智能编译（已有 build.ninja 直接调 ninja 极速增量；加 --reconfigure 强制重配 CMake，支持 -j N）
+mcx-cli clean            # 清理构建产物
+mcx-cli size             # 查看 Flash / RAM 占用汇总及各段大小
+mcx-cli bin              # 将当前 ELF 转换为 BIN 文件
+mcx-cli jlink            # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
+mcx-cli flash            # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
+mcx-cli set-sdk <PATH>   # 更新 repo / freestanding 工程绑定的 SDK 路径（支持跨机器拷贝）
 ```
 
-### Windows
+> 以上子命令通过向上查找 `.mcx-project.json` 定位当前工程，**仅在导出工程目录内可用**；未安装 `mcx-cli` 的机器仍可直接运行 `build_debug.sh` / `build_debug.bat`、`build_release` 与 `clean` 脚本独立编译。
 
-```bat
-build_debug.bat          # 编译 Debug 版本（支持 -j N 覆盖并行度）
-build_release.bat        # 编译 Release 版本
-clean.bat                # 清理构建产物
+### 独立构建脚本（不依赖 `mcx-cli`）
 
-help.bat                 # 查看工程信息、J-Link 烧录命令与开发板文档
-help.bat --size          # 查看 Flash / RAM 占用汇总及各段大小
-help.bat --bin           # 将当前 ELF 转换为 BIN 文件
-help.bat --jlink         # 一键生成 flash.jlink 烧录脚本并提示调用指令
-help.bat --flash         # 生成 flash.jlink 并直接调用 JLink.exe 烧录
-```
+- **Linux / WSL2**：`./build_debug.sh` / `./build_release.sh` / `./clean.sh`
+- **Windows**：`build_debug.bat` / `build_release.bat` / `clean.bat`
 
-> **Windows 环境变量提示**：直接运行 `help.bat --size` / `help.bat --bin` 时，若工具链命令不在当前 `PATH` 中，脚本会自动探测并临时注入 `%ARMGCC_DIR%\bin`；若需在终端直接手动调用 `arm-none-eabi-objcopy` / `arm-none-eabi-size`，请将 `%ARMGCC_DIR%\bin` 加入 Windows `PATH`（或按导出结束提示设置临时环境变量，详见 [ENV_SETUP.md](ENV_SETUP.md)）。
+> **Windows 环境变量提示**：直接运行 `mcx-cli size` / `mcx-cli bin` 时，若工具链命令不在当前 `PATH` 中，命令会自动探测并临时注入 `%ARMGCC_DIR%\bin`；若需在终端直接手动调用 `arm-none-eabi-objcopy` / `arm-none-eabi-size`，请将 `%ARMGCC_DIR%\bin` 加入 Windows `PATH`（或按导出结束提示配置 `ARMGCC_DIR` 与临时 `PATH`）。
 
 > **增量编译小技巧**：SDK 原生的 `standalone` 构建脚本每次运行都会清空 `CMakeFiles` 并重新运行 `cmake`。首次运行完 `build_debug.sh` / `build_debug.bat` 后，日常修改代码只需直接执行 `ninja -j24` 即可快速增量编译。
 
@@ -183,7 +175,10 @@ mcx-cli/
 ├── mcx_cli/
 │   ├── __init__.py          # 包版本信息
 │   ├── __main__.py          # python -m mcx_cli 入口
-│   └── cli.py               # 主程序（TUI、SQLite 索引、双平台导出与脚本生成）
+│   ├── utils.py             # 跨平台与 WSL2/Windows 路径转换公共辅助函数
+│   ├── project.py           # 导出工程元数据 (.mcx-project.json) 读写与 SDK 路径更新
+│   ├── ops.py               # 工程级跨平台命令实现 (info/size/bin/jlink/flash/set-sdk/build/clean)
+│   └── cli.py               # 主程序（CLI/TUI、SQLite 索引、双平台导出与构建脚本生成）
 ├── scripts/
 │   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）
 ├── pyproject.toml           # PEP 621 / Hatchling 打包配置（支持跨平台 .whl）
