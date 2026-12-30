@@ -44,6 +44,8 @@ class MemoryRegion:
     editable: bool = True
     modified: bool = False
     raw_line: str = ""
+    mem_line_idx: Optional[int] = None
+    initial_out_of_chip: bool = False
 
     @property
     def end(self) -> int:
@@ -98,6 +100,9 @@ class LinkerDocument:
     eval_symbols: Dict[str, int] = field(default_factory=dict)
     newline: str = "\n"
     has_bom: bool = False
+    memory_raw_lines: List[str] = field(default_factory=list)
+    memory_region_line_indices: Set[int] = field(default_factory=set)
+    build_config: Optional[str] = None
 
 
 def parse_size_or_addr(text: str) -> int:
@@ -395,32 +400,53 @@ def _expand_cmake_root_ld_path(raw: str, project_root: Path) -> Path:
 
 
 def find_preprocessed_linker_map(project_root: Path) -> Dict[Path, Path]:
-    """Map generated .ld output paths in CMakeLists.txt custom commands to their source .ld templates."""
+    """Map generated .ld outputs in CMakeLists.txt / build.ninja to in-project source .ld templates."""
     resolved_root = project_root.resolve()
-    cmake_file = resolved_root / "CMakeLists.txt"
-    if not cmake_file.is_file():
-        return {}
-    try:
-        txt = cmake_file.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return {}
-
     mapping: Dict[Path, Path] = {}
-    for block_m in re.finditer(r"add_custom_command\s*\(([^()]*)\)", txt, re.IGNORECASE):
-        block = block_m.group(1)
-        out_m = re.search(r'(?:^|\s)-o\s+(?:\\?["\'])?([^\s"\'\\)]+\.ld)', block)
-        if not out_m:
+
+    def _record(src_tok: str, out_tok: str) -> None:
+        out_path = _expand_cmake_root_ld_path(out_tok, resolved_root)
+        src_path = _expand_cmake_root_ld_path(src_tok, resolved_root)
+        if src_path.is_file() and src_path.is_relative_to(resolved_root) and src_path != out_path:
+            mapping[out_path] = src_path
+
+    cmake_file = resolved_root / "CMakeLists.txt"
+    if cmake_file.is_file():
+        try:
+            txt = cmake_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            txt = ""
+        for block_m in re.finditer(r"add_custom_command\s*\(([^()]*)\)", txt, re.IGNORECASE):
+            block = block_m.group(1)
+            out_m = re.search(r'(?:^|\s)-o\s+(?:\\?["\'])?([^\s"\'\\)]+\.ld)', block)
+            if not out_m:
+                continue
+            cmd_m = re.search(r"\bCOMMAND\b(.*)$", block[: out_m.start()], re.DOTALL | re.IGNORECASE)
+            if not cmd_m:
+                continue
+            for src_tok in re.findall(r'(?:\\?["\'])?([^\s"\'\\)]+\.ld)', cmd_m.group(1)):
+                _record(src_tok, out_m.group(1))
+
+    ninja_files: List[Path] = [resolved_root / "build.ninja"]
+    for bdir in sorted(resolved_root.glob("build_*")):
+        if bdir.is_dir():
+            ninja_files.append(bdir / "build.ninja")
+    for nf in ninja_files:
+        if not nf.is_file():
             continue
-        cmd_m = re.search(r"\bCOMMAND\b(.*)$", block[: out_m.start()], re.DOTALL | re.IGNORECASE)
-        if not cmd_m:
+        try:
+            ntxt = nf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
             continue
-        out_path = _expand_cmake_root_ld_path(out_m.group(1), resolved_root)
-        src_tokens = re.findall(r'(?:\\?["\'])?([^\s"\'\\)]+\.ld)', cmd_m.group(1))
-        for src_tok in src_tokens:
-            src_path = _expand_cmake_root_ld_path(src_tok, resolved_root)
-            if src_path.is_file() and src_path != out_path:
-                mapping[out_path] = src_path
-                break
+        for line in ntxt.splitlines():
+            if not line.lstrip().startswith("COMMAND ="):
+                continue
+            out_m = re.search(r'(?:^|\s)-o\s+(?:\\?["\'])?([^\s"\'\\)]+\.ld)', line)
+            if not out_m:
+                continue
+            for src_tok in re.findall(r'(?:\\?["\'])?([^\s"\'\\)]+\.ld)', line[: out_m.start()]):
+                _record(src_tok, out_m.group(1))
+
     return mapping
 
 
@@ -485,7 +511,10 @@ def discover_linker_files(
             else:
                 _add(p, mark_active=True)
 
-    # Priority 2: Preprocessed linker.ld generated in build dir
+    # Priority 2: Project-local linker_files/*.ld (especially pre-build freestanding) & build dir linker.ld
+    if meta.export_type == "freestanding" and (meta.root / "linker_files").is_dir():
+        for lf in sorted((meta.root / "linker_files").glob("*.ld")):
+            _add(lf, mark_active=not explicit_ld)
     for cfg_name in dict.fromkeys([cfg, "debug", "release"]):
         gen_ld = meta.root / f"build_{cfg_name}" / "linker.ld"
         _add(gen_ld)
@@ -517,7 +546,7 @@ def _eval_numeric_expr(expr: str) -> Optional[int]:
     return None
 
 
-def _extract_defsyms(project_root: Path) -> Dict[str, int]:
+def _extract_defsyms(project_root: Path, build_config: Optional[str] = None) -> Dict[str, int]:
     """Extract numeric --defsym NAME=VAL linker flags from CMake / Ninja files."""
     defsyms: Dict[str, int] = {}
     search_files: List[Path] = [
@@ -525,9 +554,17 @@ def _extract_defsyms(project_root: Path) -> Dict[str, int]:
         project_root / "CMakeLists.txt",
         project_root / "build.ninja",
     ]
-    for bdir in sorted(project_root.glob("build_*")):
-        if bdir.is_dir() and (bdir / "build.ninja").is_file():
-            search_files.append(bdir / "build.ninja")
+    preferred_cfg = build_config or "debug"
+    cfg_ninja = project_root / f"build_{preferred_cfg}" / "build.ninja"
+    if cfg_ninja.is_file():
+        search_files.append(cfg_ninja)
+    elif (project_root / "build_debug" / "build.ninja").is_file():
+        search_files.append(project_root / "build_debug" / "build.ninja")
+    else:
+        for bdir in sorted(project_root.glob("build_*")):
+            if bdir.is_dir() and (bdir / "build.ninja").is_file():
+                search_files.append(bdir / "build.ninja")
+                break
 
     pat = re.compile(r'(?:--defsym(?:\s*=|\s+|,)\s*)([A-Za-z_][A-Za-z0-9_]*)=([^\s"\'\\;),]+)')
     for sf in search_files:
@@ -806,6 +843,7 @@ def parse_linker_file(
     ld_path: Path,
     project_root: Path,
     defsyms: Optional[Dict[str, int]] = None,
+    build_config: Optional[str] = None,
 ) -> LinkerDocument:
     """Parse a GNU ld script into structured regions, symbols, and SECTIONS references."""
     resolved_ld = ld_path.resolve()
@@ -835,31 +873,44 @@ def parse_linker_file(
     masked = _mask_c_comments(raw_text)
     has_preprocessor = bool(re.search(r"(?m)^\s*#\s*(?:if|ifdef|ifndef|define)\b", masked))
 
-    eff_defsyms = dict(defsyms) if defsyms is not None else _extract_defsyms(resolved_root)
+    eff_defsyms = dict(defsyms) if defsyms is not None else _extract_defsyms(resolved_root, build_config=build_config)
     eval_env: Dict[str, int] = dict(eff_defsyms)
     defined_syms: Set[str] = set(eff_defsyms.keys())
     evaluator = _LdExprEvaluator(eval_env, defined_syms)
 
     mem_span = _find_block_span(masked, r"\bMEMORY\s*\{")
     pre_mem_text = masked[: mem_span[0]] if mem_span is not None else masked
-    for am in re.finditer(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+?)\s*;", pre_mem_text):
-        sym_name, expr = am.group(1).strip(), am.group(2).strip()
+    assign_re = re.compile(
+        r"(?m)^\s*(?:"
+        r"#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([^\s\\][^\\\n]*?)\s*$|"
+        r"PROVIDE\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;)]+?)\s*\)\s*;?|"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+?)\s*;"
+        r")"
+    )
+    for am in assign_re.finditer(pre_mem_text):
+        sym_name = (am.group(1) or am.group(3) or am.group(5) or "").strip()
+        expr = (am.group(2) or am.group(4) or am.group(6) or "").strip()
+        if not sym_name or not expr:
+            continue
         val = evaluator.evaluate(expr)
         if val is not None:
             eval_env[sym_name] = val
             defined_syms.add(sym_name)
 
     regions: List[MemoryRegion] = []
+    memory_raw_lines: List[str] = []
+    memory_region_line_indices: Set[int] = set()
     if mem_span is not None:
         mem_body = masked[mem_span[0] : mem_span[1]]
         raw_mem_body = raw_text[mem_span[0] : mem_span[1]]
+        memory_raw_lines = raw_mem_body.split("\n")
         reg_re = re.compile(
             r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*:\s*"
             r"(?:ORIGIN|ORG|o)\s*=\s*([^,]+?)\s*,\s*"
             r"(?:LENGTH|LEN|l)\s*=\s*(.+?)\s*$",
             re.IGNORECASE,
         )
-        for line, raw_line in zip(mem_body.splitlines(), raw_mem_body.splitlines()):
+        for line_idx, (line, raw_line) in enumerate(zip(mem_body.split("\n"), memory_raw_lines)):
             m = reg_re.match(line)
             if not m:
                 continue
@@ -869,6 +920,7 @@ def parse_linker_file(
             len_expr = m.group(4).strip()
             orig_val = evaluator.evaluate(orig_expr)
             len_val = evaluator.evaluate(len_expr)
+            memory_region_line_indices.add(line_idx)
             regions.append(
                 MemoryRegion(
                     name=rname,
@@ -880,13 +932,14 @@ def parse_linker_file(
                     editable=True,
                     modified=False,
                     raw_line=raw_line,
+                    mem_line_idx=line_idx,
                 )
             )
 
     symbols: Dict[str, LinkerSymbol] = {}
     for sym_name in ("HEAP_SIZE", "STACK_SIZE"):
         sm = re.search(
-            rf"(?m)^(\s*{sym_name}\s*=\s*.*?(0[xX][0-9a-fA-F]+|\d+)\s*;)\s*$",
+            rf"(?m)^(\s*(?:PROVIDE\s*\(\s*)?{sym_name}\s*=\s*.*?(0[xX][0-9a-fA-F]+|\d+)\s*\)?\s*;?)\s*$",
             masked,
         )
         if sm:
@@ -917,7 +970,22 @@ def parse_linker_file(
         eval_symbols=eval_env,
         newline=newline,
         has_bom=has_bom,
+        memory_raw_lines=memory_raw_lines,
+        memory_region_line_indices=memory_region_line_indices,
+        build_config=build_config,
     )
+
+
+def mark_initial_chip_bounds(doc: LinkerDocument, hw: HardwareConstraints) -> None:
+    """Record which regions already lay outside chip.yml blocks before editing."""
+    if not hw.blocks:
+        return
+    for r in doc.regions:
+        if r.length <= 0:
+            r.initial_out_of_chip = False
+            continue
+        exact = next((b for b in hw.blocks if b.addr <= r.origin and r.end <= b.end), None)
+        r.initial_out_of_chip = exact is None
 
 
 def find_enclosing_block(region: MemoryRegion, blocks: List[MemoryBlock]) -> Optional[MemoryBlock]:
@@ -942,6 +1010,20 @@ def can_delete_region(doc: LinkerDocument, region_name: str) -> Tuple[bool, str]
     return True, ""
 
 
+VALID_LD_ATTR_CHARS = frozenset("RWXAIL!")
+
+
+def validate_region_attr(raw: str) -> Tuple[bool, str]:
+    """Validate GNU ld MEMORY region attributes (allowed flags: R, W, X, A, I, L, !)."""
+    norm = raw.strip().upper()
+    if not norm or not any(ch.isalpha() for ch in norm) or not set(norm).issubset(VALID_LD_ATTR_CHARS):
+        return (
+            False,
+            f"非法分区属性 {raw!r}（GNU ld 仅支持 R/W/X/A/I/L/!，常见: RX / RW / R / RWX）",
+        )
+    return True, norm
+
+
 def _is_symbolic_region(r: MemoryRegion) -> bool:
     if r.modified:
         return False
@@ -956,6 +1038,11 @@ def validate_layout(doc: LinkerDocument, hw: HardwareConstraints) -> List[Valida
     seen_names: Dict[str, int] = {}
 
     for r in doc.regions:
+        ok_attr, attr_res = validate_region_attr(r.attr or "")
+        if not ok_attr:
+            issues.append(
+                ValidationIssue("error", "INVALID_ATTR", f"分区 {r.name}: {attr_res}", [r.name])
+            )
         seen_names[r.name] = seen_names.get(r.name, 0) + 1
     dups = [n for n, cnt in seen_names.items() if cnt > 1]
     for d in dups:
@@ -994,7 +1081,7 @@ def validate_layout(doc: LinkerDocument, hw: HardwareConstraints) -> List[Valida
             exact = next((b for b in hw.blocks if b.addr <= r.origin and r.end <= b.end), None)
             if exact is None:
                 start_hit = next((b for b in hw.blocks if b.addr <= r.origin < b.end), None)
-                sev = "warning" if is_sym else "error"
+                sev = "warning" if (is_sym or r.initial_out_of_chip) else "error"
                 if start_hit is not None:
                     over = r.end - start_hit.end
                     issues.append(
@@ -1067,12 +1154,63 @@ def validate_layout(doc: LinkerDocument, hw: HardwareConstraints) -> List[Valida
     return issues
 
 
+def format_region_ld_line(r: MemoryRegion) -> str:
+    """Format a single MEMORY region line identically to save_linker_file output."""
+    if not r.modified and r.raw_line:
+        return r.raw_line
+    attr_str = r.attr or "RX"
+    attr_col = f"({attr_str})"
+    write_numeric = (
+        r.length >= 0
+        and (
+            r.modified
+            or (not r.origin_expr and not r.length_expr)
+            or (_eval_numeric_expr(r.origin_expr) is not None and _eval_numeric_expr(r.length_expr) is not None)
+        )
+    )
+    if write_numeric:
+        return f"  {r.name:<21} {attr_col:<5} : ORIGIN = 0x{r.origin:08X}, LENGTH = 0x{r.length:08X}"
+    return f"  {r.name:<21} {attr_col:<5} : ORIGIN = {r.origin_expr}, LENGTH = {r.length_expr}"
+
+
+def _build_memory_body(doc: LinkerDocument) -> str:
+    """Splice modified/added/deleted regions back into MEMORY raw lines preserving comments and #if directives."""
+    if not doc.memory_raw_lines:
+        return "\n" + "\n".join(format_region_ld_line(r) for r in doc.regions) + "\n"
+
+    region_by_idx = {r.mem_line_idx: r for r in doc.regions if r.mem_line_idx is not None}
+    added_lines = [format_region_ld_line(r) for r in doc.regions if r.mem_line_idx is None]
+
+    new_lines: List[str] = []
+    last_region_out_pos: Optional[int] = None
+    for idx, orig_line in enumerate(doc.memory_raw_lines):
+        if idx in doc.memory_region_line_indices:
+            reg = region_by_idx.get(idx)
+            if reg is not None:
+                new_lines.append(format_region_ld_line(reg))
+                last_region_out_pos = len(new_lines)
+        else:
+            new_lines.append(orig_line)
+
+    if added_lines:
+        if last_region_out_pos is not None:
+            new_lines[last_region_out_pos:last_region_out_pos] = added_lines
+        elif len(new_lines) >= 2 and new_lines[-1] == "":
+            new_lines[-1:-1] = added_lines
+        elif new_lines == [""]:
+            new_lines = ["", *added_lines, ""]
+        else:
+            new_lines.extend(added_lines)
+
+    return "\n".join(new_lines)
+
+
 def save_linker_file(
     doc: LinkerDocument,
     project_root: Path,
     hw: HardwareConstraints,
 ) -> Path:
-    """Validate and atomically write modified MEMORY regions and symbols back to doc.path."""
+    """Validate and atomically write modified MEMORY regions back to doc.path."""
     resolved_ld = doc.path.resolve()
     resolved_root = project_root.resolve()
     if doc.is_readonly or not resolved_ld.is_relative_to(resolved_root):
@@ -1087,47 +1225,13 @@ def save_linker_file(
     if errors:
         raise ValueError("布局校验未通过，禁止保存:\n" + "\n".join(f"- {e.message}" for e in errors))
 
-    mem_lines: List[str] = []
-    for r in doc.regions:
-        if not r.modified and r.raw_line:
-            mem_lines.append(r.raw_line)
-            continue
-        attr_str = r.attr or "RX"
-        attr_col = f"({attr_str})"
-        write_numeric = (
-            r.length >= 0
-            and (
-                r.modified
-                or (not r.origin_expr and not r.length_expr)
-                or (_eval_numeric_expr(r.origin_expr) is not None and _eval_numeric_expr(r.length_expr) is not None)
-            )
-        )
-        if write_numeric:
-            mem_lines.append(
-                f"  {r.name:<21} {attr_col:<5} : ORIGIN = 0x{r.origin:08X}, LENGTH = 0x{r.length:08X}"
-            )
-        else:
-            mem_lines.append(
-                f"  {r.name:<21} {attr_col:<5} : ORIGIN = {r.origin_expr}, LENGTH = {r.length_expr}"
-            )
-
-    new_mem_body = "\n" + "\n".join(mem_lines) + "\n"
+    new_mem_body = _build_memory_body(doc)
     start, end = doc.memory_span
     new_text = doc.raw_text[:start] + new_mem_body + doc.raw_text[end:]
-
-    for sym_name, sym in doc.symbols.items():
-        if not sym.edited:
-            continue
-        pat = re.compile(
-            rf"(?m)^(\s*{re.escape(sym_name)}\s*=\s*.*?)(0[xX][0-9a-fA-F]+|\d+)(\s*;)\s*$"
-        )
-        new_text = pat.sub(rf"\g<1>0x{sym.value:04X}\g<3>", new_text, count=1)
 
     file_encoding = "utf-8-sig" if doc.has_bom else "utf-8"
     file_newline = doc.newline or "\n"
     orig_mode = stat.S_IMODE(resolved_ld.stat().st_mode)
-    bak_path = Path(f"{resolved_ld}.bak")
-    bak_path.write_text(doc.raw_text, encoding=file_encoding, newline=file_newline)
 
     fd, tmp_name = tempfile.mkstemp(prefix=".mcx-ld-", dir=str(resolved_ld.parent))
     tmp_path = Path(tmp_name)
@@ -1149,12 +1253,20 @@ def save_linker_file(
     if "gcc" in rel_parent_parts and resolved_ld != root_linker and root_linker.is_file():
         root_linker.unlink(missing_ok=True)
 
-    updated_doc = parse_linker_file(resolved_ld, project_root)
+    # Clear stale .elf binaries so `mcx-cli build` re-links directly without full clean
+    for elf_path in list(resolved_root.glob("*.elf")) + list(resolved_root.glob("build_*/*.elf")):
+        if elf_path.is_file():
+            elf_path.unlink(missing_ok=True)
+
+    updated_doc = parse_linker_file(resolved_ld, project_root, build_config=doc.build_config)
+    mark_initial_chip_bounds(updated_doc, hw)
     doc.raw_text = updated_doc.raw_text
     doc.memory_span = updated_doc.memory_span
+    doc.memory_raw_lines = updated_doc.memory_raw_lines
+    doc.memory_region_line_indices = updated_doc.memory_region_line_indices
     doc.regions = updated_doc.regions
     doc.symbols = updated_doc.symbols
     doc.referenced_regions = updated_doc.referenced_regions
     doc.newline = updated_doc.newline
     doc.has_bom = updated_doc.has_bom
-    return bak_path
+    return resolved_ld

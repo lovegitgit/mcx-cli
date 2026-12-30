@@ -325,8 +325,8 @@ def cmd_info(
         lines.append("    mcx-cli set-sdk <SDK_PATH>         # 更换工程绑定的 SDK 路径")
     lines.extend(
         [
-            f"    mcx-cli build [{build_usage}] [-j N] [--reconfigure] # 智能编译 (已有 build.ninja 直接调 ninja)",
-            "    mcx-cli mem [start|stop|status]    # 后台启动/停止/查看 Flash/RAM Web 编辑器 (127.0.0.1:9000)",
+            f"    mcx-cli build [{build_usage}] [-j N] [-r|--reconfigure] # 智能编译 (改 .ld 后加 -r 生效)",
+            "    mcx-cli mem [--check]              # 终端交互编辑 .ld (hjkl/方向键, i+ESC, u/U, :w/:wq/:x/:q/:q!)",
             "    mcx-cli clean                      # 清理构建产物",
             "",
             "[1] 工程信息:",

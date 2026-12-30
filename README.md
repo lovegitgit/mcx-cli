@@ -146,14 +146,14 @@ Linux / WSL2 依次检查 `JLINK_EXE`、`PATH` 中的 Commander、`jlink_path` �
 
 ```bash
 mcx-cli info             # 查看工程信息、编译方法、J-Link 烧录命令与开发板文档
-mcx-cli build            # 智能编译（已有 build.ninja 直接调 ninja 极速增量；加 --reconfigure 强制重配 CMake，支持 -j N）
+mcx-cli build [-r]       # 智能编译（已有 build.ninja 直接调 ninja；改 .ld 后加 -r/--reconfigure 生效，支持 -j N）
 mcx-cli clean            # 清理构建产物
 mcx-cli size             # 查看 Flash / RAM 占用汇总及各段大小
 mcx-cli bin              # 将当前 ELF 转换为 BIN 文件
 mcx-cli jlink            # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
 mcx-cli flash            # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
 mcx-cli set-sdk <PATH>   # 更新 repo / freestanding 工程绑定的 SDK 路径（支持跨机器拷贝）
-mcx-cli mem [start|stop|status] # 后台启动/查看/停止 127.0.0.1:9000 网页可视化编辑器（支持 --port N / --tui / --check）
+mcx-cli mem [--check]      # 在当前终端交互编辑 .ld（hjkl/方向键, i+ESC, u撤销/U一键还原, :w/:wq/:x/:q/:q!）
 mcx-cli migrate          # 将旧版 mcx-cli 导出的工程迁移至 .mcx-project.json 体系
 ```
 
@@ -181,8 +181,7 @@ mcx-cli/
 │   ├── project.py           # 导出工程元数据 (.mcx-project.json) 读写与 SDK 路径更新
 │   ├── ops.py               # 工程级跨平台命令实现 (info/size/bin/jlink/flash/set-sdk/build/clean)
 │   ├── linker.py            # 链接脚本 (.ld) 解析、SDK 硬件边界校验与安全写回引擎
-│   ├── mem_web.py           # 本地 Web GUI Flash/RAM 可视化点击编辑器 (mcx-cli mem 默认界面)
-│   ├── mem_tui.py           # Flash/RAM 内存布局检查与 curses 交互备选界面 (--tui / --check)
+│   ├── mem_tui.py           # Flash/RAM 内存布局检查与终端全键盘表格编辑器
 │   └── cli.py               # 主程序（CLI/TUI、SQLite 索引、双平台导出与构建脚本生成）
 ├── scripts/
 │   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）

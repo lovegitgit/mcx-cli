@@ -4849,7 +4849,7 @@ def main() -> int:
     )
     build_parser = subparsers.add_parser(
         "build",
-        help="编译当前工程（已有 build.ninja 时自动增量 ninja，加 --reconfigure 强制重配 CMake）",
+        help="编译当前工程（已有 build.ninja 时自动增量 ninja，加 -r/--reconfigure 强制重配 CMake）",
     )
     build_parser.add_argument(
         "build_type",
@@ -4877,19 +4877,13 @@ def main() -> int:
     )
     mem_parser = subparsers.add_parser(
         "mem",
-        help="查看/编辑当前导出工程的 Flash/RAM 内存布局 (.ld)，默认后台启动 Web GUI（支持 start/stop/status）",
-    )
-    mem_parser.add_argument(
-        "mem_target",
-        nargs="?",
-        default=None,
-        help="可选：子命令 start|stop|status，或直接指定 .ld 链接脚本路径（默认 start）",
+        help="查看/编辑当前导出工程的 Flash/RAM 内存布局 (.ld)，支持终端交互式表格编辑与校验",
     )
     mem_parser.add_argument(
         "ld_path",
         nargs="?",
         default=None,
-        help="可选：手动指定 .ld 链接脚本路径（例如: mcx-cli mem start path/to/file.ld）",
+        help="可选：手动指定 .ld 链接脚本路径（默认自动推导当前生效 .ld）",
     )
     mem_parser.add_argument(
         "--check",
@@ -4902,55 +4896,7 @@ def main() -> int:
         "--file",
         dest="mem_file",
         default=None,
-        help="可选：显式指定要查看或编辑的 .ld 文件路径",
-    )
-    mem_parser.add_argument(
-        "--tui",
-        dest="mem_tui",
-        action="store_true",
-        help="使用终端 curses 界面而非网页编辑器",
-    )
-    mem_parser.add_argument(
-        "--port",
-        dest="mem_port",
-        type=int,
-        default=None,
-        help="可选：指定本地网页服务端口（默认 9000，被占用时自动顺延）",
-    )
-    mem_parser.add_argument(
-        "--all",
-        dest="mem_stop_all",
-        action="store_true",
-        help="配合 stop 使用：停止全部运行中的 Memory Layout Web GUI 实例",
-    )
-    mem_parser.add_argument(
-        "--foreground",
-        dest="mem_foreground",
-        action="store_true",
-        help="在前台阻塞运行网页服务（Ctrl+C 结束）",
-    )
-    mem_parser.add_argument(
-        "--open",
-        dest="mem_open",
-        action="store_true",
-        help="启动时尝试自动打开浏览器（默认不自动打开，仅打印 URL）",
-    )
-    mem_parser.add_argument(
-        "--no-browser",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    mem_parser.add_argument(
-        "--serve-internal",
-        dest="mem_serve_internal",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    mem_parser.add_argument(
-        "--ready-file",
-        dest="mem_ready_file",
-        default=None,
-        help=argparse.SUPPRESS,
+        help="可选：同位置参数，显式指定要查看或编辑的 .ld 文件路径",
     )
     migrate_parser = subparsers.add_parser(
         "migrate",
@@ -5013,42 +4959,7 @@ def main() -> int:
         print("  mcx-cli info  |  mcx-cli mem  |  mcx-cli build  |  mcx-cli flash")
         return 0
 
-    if args.command == "mem":
-        mem_target = args.mem_target
-        if mem_target in ("start", "stop", "status"):
-            mem_action = mem_target
-            mem_explicit_ld = args.mem_file or args.ld_path
-        else:
-            mem_action = "start"
-            mem_explicit_ld = args.mem_file or mem_target or args.ld_path
-
-        try:
-            mem_meta: Optional[ProjectMeta] = load_project_meta()
-        except FileNotFoundError as exc:
-            if mem_action in ("status", "stop"):
-                mem_meta = None
-            else:
-                print(f"[错误] {exc}", file=sys.stderr)
-                return 1
-        except ValueError as exc:
-            print(f"[错误] {exc}", file=sys.stderr)
-            return 1
-
-        return cmd_mem(
-            mem_meta,
-            action=mem_action,
-            check_only=args.mem_check,
-            explicit_ld=mem_explicit_ld,
-            use_tui=args.mem_tui,
-            port=args.mem_port,
-            open_browser=bool(args.mem_open and not args.no_browser),
-            foreground=args.mem_foreground,
-            stop_all=args.mem_stop_all,
-            serve_internal=args.mem_serve_internal,
-            ready_file=args.mem_ready_file,
-        )
-
-    if args.command in ("info", "size", "bin", "jlink", "flash", "set-sdk", "build", "clean"):
+    if args.command in ("info", "size", "bin", "jlink", "flash", "set-sdk", "build", "clean", "mem"):
         try:
             meta = load_project_meta()
         except (FileNotFoundError, ValueError) as exc:
@@ -5087,6 +4998,12 @@ def main() -> int:
                 jobs=eff_build_jobs,
                 reconfigure=args.reconfigure,
                 armgcc_dir=detect_armgcc_dir(),
+            )
+        if args.command == "mem":
+            return cmd_mem(
+                meta,
+                check_only=args.mem_check,
+                explicit_ld=args.mem_file or args.ld_path,
             )
         return cmd_clean(meta)
 
