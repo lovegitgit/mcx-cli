@@ -177,12 +177,20 @@ mcx-cli/
 ├── mcx_cli/
 │   ├── __init__.py          # 包版本信息
 │   ├── __main__.py          # python -m mcx_cli 入口
-│   ├── utils.py             # 跨平台与 WSL2/Windows 路径转换公共辅助函数
-│   ├── project.py           # 导出工程元数据 (.mcx-project.json) 读写与 SDK 路径更新
+│   ├── models.py            # 全局常量、主题预设与核心数据模型 (SdkInfo/ExampleInfo/AppConfig/ExportPlan)
+│   ├── utils.py             # 跨平台原子文件写入与 WSL2/Windows 路径转换辅助函数
+│   ├── toolchain.py         # ArmGCC/Ruby/CMake/Ninja 环境组装与 J-Link 统一探测
+│   ├── config.py            # 用户全局配置 (~/.mcx-cli/config.json) 容错读取与原子持久化
+│   ├── sdk_index.py         # SDK 扫描、example.yml 解析、SQLite 缓存指纹与模糊匹配
+│   ├── tui_base.py          # Curses CJK 宽字符排版、自动换行与 Windows PDCurses 渲染补偿
+│   ├── wizard_tui.py        # 6 步交互式工程导出向导与实时配色预览 TUI
+│   ├── exporter.py          # WestApp 导出执行、双端 (.sh/.bat) 构建脚本、VS Code 预设与 Git 基线生成
+│   ├── project.py           # 导出工程元数据 (.mcx-project.json)、旧工程迁移与 SDK/IDE 路径同步
 │   ├── ops.py               # 工程级跨平台命令实现 (info/size/bin/jlink/flash/set-sdk/build/clean)
 │   ├── linker.py            # 链接脚本 (.ld) 解析、SDK 硬件边界校验与安全写回引擎
-│   ├── mem_tui.py           # Flash/RAM 内存布局检查与终端全键盘表格编辑器
-│   └── cli.py               # 主程序（CLI/TUI、SQLite 索引、双平台导出与构建脚本生成）
+│   ├── mem_tui.py           # Flash/RAM 内存布局检查与 Vim 风格终端表格编辑器
+│   └── cli.py               # CLI 参数解析与顶层命令路由
+├── tests/                   # 标准库 unittest 自动化回归测试集
 ├── scripts/
 │   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）
 ├── pyproject.toml           # PEP 621 / Hatchling 打包配置（支持跨平台 .whl）
