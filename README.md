@@ -213,6 +213,7 @@ mcx-cli/
 │   └── setup_env.sh         # Linux / WSL2 一键工具链部署脚本（随 .whl 打包，可通过 mcx-cli setup-env 调用）
 ├── pyproject.toml           # PEP 621 / Hatchling 打包配置（支持跨平台 .whl）
 ├── LICENSE                  # MIT 开源许可证
+├── CHANGELOG.md             # 版本变更日志
 ├── ENV_SETUP.md             # Linux/WSL2 详细环境部署与 Windows 极简配置说明
 └── README.md                # 本使用说明
 ```

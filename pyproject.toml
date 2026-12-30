@@ -48,6 +48,7 @@ mcx-cli = "mcx_cli.cli:main"
 [project.urls]
 Homepage = "https://github.com/xtralove/mcx-cli"
 Repository = "https://github.com/xtralove/mcx-cli"
+Changelog = "https://github.com/xtralove/mcx-cli/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "mcx_cli/__init__.py"
@@ -63,6 +64,7 @@ include = [
   "mcx_cli/**",
   "README.md",
   "ENV_SETUP.md",
+  "CHANGELOG.md",
   "LICENSE",
   "scripts/setup_env.sh",
   "pyproject.toml",
