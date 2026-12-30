@@ -2,6 +2,13 @@
 
 All notable changes to `mcx-cli` are documented in this file.
 
+## [0.2.1rc1] - 2026-12-30
+
+### Fixed & Improved
+- **多 J-Link 探针未绑定序列号烧录修复**：仅在绑定序列号（`-SelectEmuBySN` / `.jlink_sn`）时向 J-Link Commander 传递 `-NoGui 1`，避免多台探针同时连接且未绑定或清除 `.jlink_sn` 时直接失败退出（支持弹出/触发多设备选择并重新写入 `.jlink_sn`）。
+- **Windows / WSL2 共享 SDK 索引缓存互通**：修复 `_sdk_cache_fingerprint` 中目录 `st_size`（NTFS `0` 与 WSL2 9P `4096` 差异）及纳秒级 `st_mtime_ns` 跨端不一致导致的 `.mcx_cli_index.db` 重复全量重建问题，改为忽略目录 `st_size` 并以整数秒计算 `mtime`。
+- **文档与仓库链接修正**：将 `pyproject.toml` `[project.urls]` 切换为 GitLab（`solonobita/mcx-cli`），并在 `README.md` 恢复 `ENV_SETUP.md` 与 `LICENSE` 绝对 GitLab 链接以避免 PyPI 页面 404。
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
