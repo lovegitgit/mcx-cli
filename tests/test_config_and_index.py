@@ -1,10 +1,12 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import mcx_cli.cli as cli
+from mcx_cli.sdk_index import _sdk_cache_fingerprint
 
 
 def _create_fake_sdk(root: Path, name: str = "SDK_26_03_00_MCXN", board: str = "frdmmcxn947") -> Path:
@@ -130,6 +132,39 @@ class ConfigAndIndexTests(unittest.TestCase):
                 rc_fail = cli.run_self_check(jobs=8, cfg=cfg)
             self.assertEqual(rc_fail, 1)
             self.assertTrue((sdk_dir / cli.INDEX_FILENAME).is_file())
+
+    def test_cache_fingerprint_ignores_dir_st_size_and_subsecond_mtime_for_win_wsl_sharing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk_dir = _create_fake_sdk(Path(tmp), board="frdmmcxn947")
+            mcux = sdk_dir / "mcuxsdk"
+            ver_file = mcux / "MCUX_VERSION"
+            ver_bytes = ver_file.stat().st_size
+
+            # Verify exact serialized format omits dir st_size and uses integer seconds
+            fp = _sdk_cache_fingerprint(mcux)
+            segs = fp.split("|")
+            self.assertEqual(len(segs), 3)
+            self.assertRegex(segs[0], r"^examples:\d+$")
+            self.assertRegex(segs[1], r"^examples/_boards:\d+$")
+            self.assertRegex(segs[2], rf"^MCUX_VERSION:\d+:{ver_bytes}$")
+
+            # Simulate Windows NTFS (dir st_size=0, .125s) vs WSL2 9P (dir st_size=4096, .875s)
+            def _make_stat(self_path: Path, is_win: bool) -> os.stat_result:
+                if self_path.name == "MCUX_VERSION":
+                    return os.stat_result((0o100644, 0, 0, 1, 0, 0, ver_bytes, 0, 1700000100.1 if is_win else 1700000100.9, 0))
+                dir_sz = 0 if is_win else 4096
+                mtime = 1700000200.2 if is_win else 1700000200.8
+                return os.stat_result((0o040755, 0, 0, 2, 0, 0, dir_sz, 0, mtime, 0))
+
+            with patch.object(Path, "stat", lambda p: _make_stat(p, is_win=True)):
+                win_fp = _sdk_cache_fingerprint(mcux)
+            with patch.object(Path, "stat", lambda p: _make_stat(p, is_win=False)):
+                wsl_fp = _sdk_cache_fingerprint(mcux)
+            self.assertEqual(win_fp, wsl_fp)
+
+            # Still invalidates when MCUX_VERSION size changes or .git/HEAD advances
+            ver_file.write_text(ver_file.read_text(encoding="utf-8") + "# updated\n", encoding="utf-8")
+            self.assertNotEqual(_sdk_cache_fingerprint(mcux), fp)
 
 
 if __name__ == "__main__":

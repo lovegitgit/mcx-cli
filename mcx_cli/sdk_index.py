@@ -245,7 +245,7 @@ def _read_git_head_signature(repo_dir: Path) -> str:
                 return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
             packed = git_dir / "packed-refs"
             if packed.is_file():
-                return f"{ref_rel}@{packed.stat().st_mtime_ns}"
+                return f"{ref_rel}@{int(packed.stat().st_mtime)}"
             return ref_rel
         return head_txt
     except OSError:
@@ -253,13 +253,16 @@ def _read_git_head_signature(repo_dir: Path) -> str:
 
 
 def _sdk_cache_fingerprint(mcuxsdk_dir: Path) -> str:
-    """Compute a fast composite cache invalidation fingerprint for an SDK directory."""
+    """Compute a fast composite cache invalidation fingerprint shared across Windows and WSL2."""
     parts: List[str] = []
-    for rel in ("examples", "examples/_boards", "MCUX_VERSION"):
+    for rel, include_size in (("examples", False), ("examples/_boards", False), ("MCUX_VERSION", True)):
         target = mcuxsdk_dir / rel
         try:
             st = target.stat()
-            parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+            if include_size:
+                parts.append(f"{rel}:{int(st.st_mtime)}:{st.st_size}")
+            else:
+                parts.append(f"{rel}:{int(st.st_mtime)}")
         except OSError:
             parts.append(f"{rel}:0")
     git_sig = _read_git_head_signature(mcuxsdk_dir)
