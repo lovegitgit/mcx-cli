@@ -49,7 +49,15 @@ from mcx_cli.ops import (
     cmd_size,
 )
 from mcx_cli.project import ProjectMeta, load_project_meta, migrate_project_dir, write_project_meta
-from mcx_cli.utils import IS_WINDOWS, is_wsl, wsl_to_win_path
+from mcx_cli.toolchain import (
+    DEFAULT_LOCAL_BIN,
+    build_tool_env,
+    detect_armgcc_dir,
+    detect_preferred_ruby_bin,
+    find_jlink_executable,
+    resolve_jlink,
+)
+from mcx_cli.utils import IS_WINDOWS, is_wsl, normalize_user_path, wsl_to_win_path
 
 DEFAULT_SDK_PATH = Path("D:/NXP/mcuxpresso-sdk") if IS_WINDOWS else Path("/mnt/d/NXP/mcuxpresso-sdk")
 SDKS_ROOT_PATH = Path("D:/NXP/SDKS") if IS_WINDOWS else Path("/mnt/d/NXP/SDKS")
@@ -127,21 +135,6 @@ THEME_PRESETS: Dict[str, Dict[str, object]] = {
         "error": "red",
     },
 }
-
-DEFAULT_TOOLCHAIN_CANDIDATES = [
-    Path.home() / "opt" / "arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi",
-    Path.home() / "toolchains" / "arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi",
-]
-DEFAULT_RUBY_BIN_CANDIDATES = (
-    [
-        Path("C:/Ruby32-x64/bin"),
-        Path("C:/Ruby33-x64/bin"),
-        Path("C:/Ruby31-x64/bin"),
-    ]
-    if IS_WINDOWS
-    else [Path.home() / "opt" / "ruby-3.2.6" / "bin"]
-)
-DEFAULT_LOCAL_BIN = Path.home() / ".local" / "bin"
 
 
 @dataclass
@@ -339,105 +332,8 @@ def safe_addstr(stdscr, y: int, x: int, text: str, attr: int = 0) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Toolchain, Ruby, Ninja & SDK discovery
+# SDK discovery & version parsing
 # ---------------------------------------------------------------------------
-
-def detect_armgcc_dir() -> Optional[Path]:
-    gcc_exe = "arm-none-eabi-gcc.exe" if IS_WINDOWS else "arm-none-eabi-gcc"
-    env_dir = os.environ.get("ARMGCC_DIR", "").strip()
-    if env_dir:
-        p = Path(env_dir).expanduser()
-        if (p / "bin" / gcc_exe).is_file():
-            return p
-
-    candidates: List[Path] = []
-    if IS_WINDOWS:
-        mcux_tools = Path.home() / ".mcuxpressotools"
-        if mcux_tools.is_dir():
-            try:
-                candidates.extend(sorted(mcux_tools.glob("arm-gnu-toolchain-*"), reverse=True))
-            except OSError:
-                pass
-    candidates.extend(DEFAULT_TOOLCHAIN_CANDIDATES)
-
-    for cand in candidates:
-        if (cand / "bin" / gcc_exe).is_file():
-            return cand
-    gcc_in_path = shutil.which("arm-none-eabi-gcc")
-    if gcc_in_path:
-        return Path(gcc_in_path).resolve().parent.parent
-    return None
-
-
-def detect_preferred_ruby_bin() -> Optional[Path]:
-    ruby_exe = "ruby.exe" if IS_WINDOWS else "ruby"
-    candidates: List[Path] = []
-    if IS_WINDOWS:
-        mcux_tools = Path.home() / ".mcuxpressotools"
-        if mcux_tools.is_dir():
-            try:
-                for p in sorted(mcux_tools.glob("ruby*"), reverse=True):
-                    candidates.append(p / "bin")
-            except OSError:
-                pass
-    candidates.extend(DEFAULT_RUBY_BIN_CANDIDATES)
-
-    for cand in candidates:
-        if (cand / ruby_exe).is_file():
-            return cand
-    ruby_in_path = shutil.which("ruby")
-    if ruby_in_path:
-        return Path(ruby_in_path).resolve().parent
-    return None
-
-
-def build_tool_env(jobs: int = DEFAULT_JOBS) -> Dict[str, str]:
-    env = os.environ.copy()
-    prepend_dirs: List[str] = []
-
-    armgcc = detect_armgcc_dir()
-    if armgcc:
-        env["ARMGCC_DIR"] = str(armgcc)
-        if str(armgcc) not in ("/usr", "/"):
-            prepend_dirs.append(str(armgcc / "bin"))
-
-    ruby_bin = detect_preferred_ruby_bin()
-    if ruby_bin and str(ruby_bin) not in ("/usr/bin", "/bin"):
-        prepend_dirs.append(str(ruby_bin))
-
-    # Keep current Python 3.10+ (and pyenv shims) ahead of ~/.local/bin to avoid stale scripts
-    py_bin_dir = str(Path(sys.executable).resolve().parent)
-    if py_bin_dir not in ("/usr/bin", "/bin"):
-        prepend_dirs.append(py_bin_dir)
-
-    if IS_WINDOWS:
-        mcux_tools = Path.home() / ".mcuxpressotools"
-        if mcux_tools.is_dir():
-            for tool_dir in (mcux_tools / "ninja", mcux_tools / "cmake" / "bin"):
-                if tool_dir.is_dir():
-                    prepend_dirs.append(str(tool_dir))
-            try:
-                for cand in sorted(mcux_tools.glob("cmake*"), reverse=True):
-                    if (cand / "bin").is_dir():
-                        prepend_dirs.append(str(cand / "bin"))
-            except OSError:
-                pass
-    else:
-        pyenv_shims = Path.home() / ".pyenv" / "shims"
-        if pyenv_shims.is_dir():
-            prepend_dirs.append(str(pyenv_shims))
-        if DEFAULT_LOCAL_BIN.is_dir():
-            prepend_dirs.append(str(DEFAULT_LOCAL_BIN))
-
-    old_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    merged: List[str] = []
-    for p in prepend_dirs + old_parts:
-        if p not in merged:
-            merged.append(p)
-    env["PATH"] = os.pathsep.join(merged)
-    env["CMAKE_BUILD_PARALLEL_LEVEL"] = str(max(1, jobs))
-    return env
-
 
 def parse_mcux_version(sdk_root: Path) -> Tuple[str, Optional[Path], bool]:
     """Return (version_str, mcuxsdk_dir, is_legacy)."""
@@ -486,26 +382,6 @@ def list_boards_in_sdk(mcuxsdk_dir: Optional[Path]) -> List[str]:
     except OSError:
         return []
     return sorted(boards, key=str.lower)
-
-
-def normalize_user_path(raw: str) -> Path:
-    """Normalize Linux/WSL or Windows path according to host OS."""
-    s = raw.strip()
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
-        s = s[1:-1].strip()
-    if IS_WINDOWS:
-        m_wsl = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
-        if m_wsl:
-            drive = m_wsl.group(1).upper()
-            rest = (m_wsl.group(2) or "").strip("/")
-            return Path(f"{drive}:/{rest}") if rest else Path(f"{drive}:/")
-        return Path(s).expanduser()
-    m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
-    if m:
-        drive = m.group(1).lower()
-        rest = m.group(2).replace("\\", "/").strip("/")
-        return Path(f"/mnt/{drive}/{rest}") if rest else Path(f"/mnt/{drive}")
-    return Path(s).expanduser()
 
 
 def load_config() -> AppConfig:
@@ -2805,30 +2681,6 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
 # MCUXpresso for VS Code compatibility metadata generation
 # ---------------------------------------------------------------------------
 
-def _resolve_jlink_cmd_spec(
-    jlink_path: Optional[Path],
-    for_windows: bool,
-) -> str:
-    """
-    Resolve J-Link command display string.
-    Priority:
-      1) System PATH has JLink.exe / JLinkExe -> simplified command
-      2) Else if jlink_path is configured     -> quoted full path
-      3) Else                                 -> simplified command
-    """
-    short_cmd = "JLink.exe" if for_windows else "JLinkExe"
-    config_exec = ""
-    if jlink_path is not None:
-        resolved = (jlink_path / short_cmd) if jlink_path.is_dir() else jlink_path
-        config_exec = wsl_to_win_path(resolved, "\\") if (for_windows and IS_WINDOWS) else str(resolved)
-
-    if shutil.which(short_cmd) is not None:
-        return short_cmd
-    if config_exec:
-        return f'"{config_exec}"'
-    return short_cmd
-
-
 def normalize_sdk_version_for_vscode(version: str) -> str:
     m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", version.strip())
     if m:
@@ -2920,57 +2772,6 @@ def _runner_device(board_dir: Path, device: str, core_id: str, chip: str) -> str
                 device = _chip_default(chip, "MCUX_TOOLCHAIN_JLINK_CPU_IDENTIFIER") or device
             return device + (template.group(2) or "") if device else ""
     return ""
-
-
-def _bash_jlink_alias() -> Optional[Path]:
-    """Read a literal Commander path without sourcing the user's shell startup file."""
-    definition = ""
-    try:
-        with (Path.home() / ".bashrc").open(encoding="utf-8", errors="ignore") as stream:
-            for line in stream:
-                if re.match(r"^\s*alias\s+jlink=", line):
-                    definition = line.partition("=")[2]
-        values = shlex.split(definition, comments=True)
-        if len(values) != 1:
-            return None
-        command = shlex.split(values[0])
-    except (OSError, ValueError):
-        return None
-    if len(command) != 1:
-        return None
-    candidate = Path(command[0]).expanduser()
-    if not candidate.is_absolute() or candidate.name.lower() not in ("jlink.exe", "jlinkexe"):
-        return None
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return candidate
-    return None
-
-
-def _find_jlink_executable(jlink_path: Optional[Path]) -> Optional[Path]:
-    """Follow the generated scripts' executable search order before querying Commander."""
-    windows = IS_WINDOWS or is_wsl()
-    name = "JLink.exe" if windows else "JLinkExe"
-    override = os.environ.get("JLINK_EXE")
-    found = shutil.which(override or name)
-    if found:
-        return Path(found).absolute()
-    path = Path(override) if override else jlink_path
-    if path:
-        candidate = path / name if path.is_dir() else path
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate.absolute()
-        return None
-    if not IS_WINDOWS:
-        alias = _bash_jlink_alias()
-        if alias:
-            return alias
-    if windows:
-        for folder in ("Program Files", "Program Files (x86)"):
-            root = Path("C:/" if IS_WINDOWS else "/mnt/c") / folder / "SEGGER"
-            for candidate in sorted(root.glob("JLink*/JLink.exe")):
-                if candidate.is_file() and os.access(candidate, os.X_OK):
-                    return candidate
-    return None
 
 
 def _jlink_devices(out_dir: Path, executable: Path) -> set[str]:
@@ -3076,7 +2877,7 @@ def _flash_help(
         url += index.parent.relative_to(docs).as_posix() + "/"
     url += "index.html"
 
-    executable = _find_jlink_executable(jlink_path) if target else None
+    executable = find_jlink_executable(jlink_path) if target else None
     supported = _jlink_devices(out_dir, executable) if executable else set()
     selected = _match_jlink_device(target, device, core, supported, index)
     notes = []
@@ -3452,7 +3253,7 @@ def write_help_md(
     core_flag = f" -- -Dcore_id={ex.core_id}" if ex.core_id else ""
     core_flag_gui = f" -Dcore_id={ex.core_id}" if ex.core_id else ""
     win_jlink = IS_WINDOWS or (is_wsl() and (not flash.executable or flash.executable.suffix.lower() == ".exe"))
-    jlink_disp_cmd = _resolve_jlink_cmd_spec(flash.executable or jlink_path, for_windows=win_jlink)
+    _, jlink_disp_cmd, _ = resolve_jlink(flash.executable or jlink_path)
 
     if IS_WINDOWS:
         win_sdk_path = wsl_to_win_path(sdk.path, "\\")

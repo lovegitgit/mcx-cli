@@ -23,34 +23,89 @@ def is_wsl() -> bool:
         return False
 
 
+def normalize_user_path(raw: str) -> Path:
+    """Normalize Linux/WSL or Windows path according to host OS."""
+    s = raw.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    if IS_WINDOWS:
+        m_wsl = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
+        if m_wsl:
+            drive = m_wsl.group(1).upper()
+            rest = (m_wsl.group(2) or "").strip("/")
+            return Path(f"{drive}:/{rest}") if rest else Path(f"{drive}:/")
+        return Path(s).expanduser()
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/").strip("/")
+        return Path(f"/mnt/{drive}/{rest}") if rest else Path(f"/mnt/{drive}")
+    m_drive_only = re.match(r"^([A-Za-z]):$", s)
+    if m_drive_only:
+        return Path(f"/mnt/{m_drive_only.group(1).lower()}")
+    return Path(s).expanduser()
+
+
 def wsl_to_win_path(path: Path, slash: str = "/") -> str:
     """Convert a POSIX or WSL2 /mnt/<drive> path into a Windows-formatted path string."""
-    s = str(path)
+    raw_s = str(path)
+
+    # Already a Windows drive path (e.g. D:\foo or d:/foo)
+    m_win = re.match(r"^([a-zA-Z]):(?:[\\/](.*))?$", raw_s)
+    if m_win:
+        drive = m_win.group(1).upper()
+        rest = (m_win.group(2) or "").replace("\\", "/").strip("/")
+        rest_fmt = rest.replace("/", slash)
+        return f"{drive}:{slash}{rest_fmt}" if rest_fmt else f"{drive}:{slash}"
+
+    # Already a UNC path (e.g. \\wsl.localhost\Ubuntu\... or //wsl.localhost/Ubuntu/...)
+    if raw_s.startswith("\\\\") or raw_s.startswith("//"):
+        body = raw_s[2:].replace("\\", "/").strip("/")
+        prefix = "\\\\" if slash == "\\" else "//"
+        return f"{prefix}{body.replace('/', slash)}" if body else prefix
+
+    # Resolve symlinks and relative paths safely before checking /mnt/<drive>
+    try:
+        s = str(path.expanduser().resolve(strict=False))
+    except OSError:
+        s = raw_s
+
     if IS_WINDOWS:
         m_wsl = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
         if m_wsl:
             drive = m_wsl.group(1).upper()
             rest = (m_wsl.group(2) or "").replace("/", slash)
             return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
+        m_win_resolved = re.match(r"^([a-zA-Z]):(?:[\\/](.*))?$", s)
+        if m_win_resolved:
+            drive = m_win_resolved.group(1).upper()
+            rest = (m_win_resolved.group(2) or "").replace("\\", slash).replace("/", slash)
+            return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
         return s.replace("\\", slash).replace("/", slash)
+
     m = re.match(r"^/mnt/([a-zA-Z])(?:/(.*))?$", s)
     if m:
-        drive = m.group(1).lower()
+        drive = m.group(1).upper()
         rest = (m.group(2) or "").replace("/", slash)
         return f"{drive}:{slash}{rest}" if rest else f"{drive}:{slash}"
+
     distro = os.environ.get("WSL_DISTRO_NAME", "").strip()
     if distro and s.startswith("/"):
         rel = s.lstrip("/").replace("/", slash)
         if slash == "\\":
             return f"\\\\wsl.localhost\\{distro}\\{rel}" if rel else f"\\\\wsl.localhost\\{distro}"
         return f"//wsl.localhost/{distro}/{rel}" if rel else f"//wsl.localhost/{distro}"
+
     wslpath_bin = shutil.which("wslpath")
     if wslpath_bin:
         try:
             res = subprocess.run([wslpath_bin, "-w", s], capture_output=True, text=True, timeout=2)
             if res.returncode == 0 and res.stdout.strip():
                 win_p = res.stdout.strip()
+                m_wp = re.match(r"^([a-zA-Z]):(.*)$", win_p)
+                if m_wp:
+                    win_p = f"{m_wp.group(1).upper()}:{m_wp.group(2)}"
                 return win_p.replace("\\", slash) if slash != "\\" else win_p
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
     return s.replace("/", slash)

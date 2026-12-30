@@ -17,32 +17,12 @@ from mcx_cli.project import (
     update_build_scripts_sdk,
     write_project_meta,
 )
+from mcx_cli.toolchain import build_tool_env, resolve_jlink
 from mcx_cli.utils import IS_WINDOWS, is_wsl, wsl_to_win_path
 
 
 def _build_tool_env(armgcc_dir: Optional[Path]) -> Dict[str, str]:
-    env = os.environ.copy()
-    prepend: List[str] = []
-    append: List[str] = []
-    if armgcc_dir is not None:
-        env["ARMGCC_DIR"] = str(armgcc_dir)
-        if str(armgcc_dir) not in ("/usr", "/"):
-            prepend.append(str(armgcc_dir / "bin"))
-    if IS_WINDOWS:
-        ninja_dir = Path.home() / ".mcuxpressotools" / "ninja"
-        if ninja_dir.is_dir():
-            append.append(str(ninja_dir))
-    else:
-        for extra in (Path.home() / ".pyenv" / "shims", Path.home() / ".local" / "bin"):
-            if extra.is_dir():
-                append.append(str(extra))
-    old_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    merged: List[str] = []
-    for p in prepend + old_parts + append:
-        if p not in merged:
-            merged.append(p)
-    env["PATH"] = os.pathsep.join(merged)
-    return env
+    return build_tool_env(armgcc_dir=armgcc_dir)
 
 
 def _default_elf_path(meta: ProjectMeta) -> Path:
@@ -101,77 +81,6 @@ def find_elf(meta: ProjectMeta, explicit_elf: Optional[str] = None) -> Path:
 
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return candidates[0]
-
-
-def _display_jlink_path(p: Path, is_win_exe: bool) -> str:
-    if is_win_exe:
-        return wsl_to_win_path(p, "\\")
-    return str(p)
-
-
-def resolve_jlink(config_jlink_path: Optional[Path]) -> Tuple[Optional[str], str, bool]:
-    """
-    Resolve J-Link Commander executable.
-    Returns (exec_path_or_none, display_cmd, is_win_exe).
-    """
-    wsl = is_wsl()
-    win = IS_WINDOWS
-    default_win = win or wsl
-    short_cmd = "JLink.exe" if default_win else "JLinkExe"
-
-    env_jlink = os.environ.get("JLINK_EXE", "").strip()
-    if env_jlink:
-        cand = Path(env_jlink).expanduser()
-        is_win_exe = win or str(cand).lower().endswith(".exe")
-        if cand.is_dir():
-            cand = cand / ("JLink.exe" if is_win_exe else "JLinkExe")
-        disp = f'"{_display_jlink_path(cand, is_win_exe)}"'
-        return str(cand), disp, is_win_exe
-
-    in_path = shutil.which(short_cmd)
-    if in_path:
-        is_win_exe = win or in_path.lower().endswith(".exe")
-        return in_path, short_cmd, is_win_exe
-
-    if wsl:
-        alt_linux = shutil.which("JLinkExe")
-        if alt_linux and config_jlink_path is None:
-            return alt_linux, "JLinkExe", False
-
-    if config_jlink_path is not None:
-        cfg_is_win = win or str(config_jlink_path).lower().endswith(".exe") or (
-            wsl and config_jlink_path.is_dir() and (config_jlink_path / "JLink.exe").is_file()
-        )
-        cfg_short = "JLink.exe" if cfg_is_win else "JLinkExe"
-        cand = (config_jlink_path / cfg_short) if config_jlink_path.is_dir() else config_jlink_path
-        if cand.is_file():
-            disp = f'"{_display_jlink_path(cand, cfg_is_win)}"'
-            return str(cand), disp, cfg_is_win
-
-    if default_win:
-        segger_roots: List[Path] = []
-        if win:
-            for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
-                val = os.environ.get(env_var, "").strip()
-                if val:
-                    segger_roots.append(Path(val) / "SEGGER")
-        else:
-            segger_roots.extend(
-                [
-                    Path("/mnt/c/Program Files/SEGGER"),
-                    Path("/mnt/c/Program Files (x86)/SEGGER"),
-                ]
-            )
-        for sroot in segger_roots:
-            if not sroot.is_dir():
-                continue
-            for jdir in sorted(sroot.glob("JLink*"), reverse=True):
-                cand = jdir / "JLink.exe"
-                if cand.is_file():
-                    disp = f'"{_display_jlink_path(cand, True)}"'
-                    return str(cand), disp, True
-
-    return None, short_cmd, default_win
 
 
 def _load_jlink_sn(meta: ProjectMeta, explicit_sn: Optional[str], reset_sn: bool) -> Tuple[str, bool, bool]:
@@ -246,7 +155,7 @@ def _build_jlink_args(meta: ProjectMeta, sn: str, script_arg: str) -> List[str]:
 
 
 def _format_cmd_display(cmd_head: str, args: List[str], is_win_exe: bool) -> str:
-    if is_win_exe:
+    if IS_WINDOWS:
         formatted = []
         for a in args:
             formatted.append(f'"{a}"' if (" " in a or "\\" in a) else a)
@@ -501,7 +410,10 @@ def _run_jlink_capture(
             if log_path.is_file():
                 log_text = log_path.read_text(encoding="utf-8", errors="replace")
         finally:
-            log_path.unlink(missing_ok=True)
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return res.returncode, log_text
 
     proc = subprocess.Popen(
@@ -557,17 +469,17 @@ def cmd_flash(
     args = _build_jlink_args(meta, sn_val, script_arg)
 
     if not exe_path:
+        env_jlink = os.environ.get("JLINK_EXE", "").strip()
+        if env_jlink:
+            print(f"[错误] JLINK_EXE 指向的 J-Link 可执行文件无效或不存在: {env_jlink}", file=sys.stderr)
+        elif config_jlink_path is not None:
+            print(f"[错误] 配置的 jlink_path 无效或不存在: {config_jlink_path}", file=sys.stderr)
         short_cmd = "JLink.exe" if is_win_exe else "JLinkExe"
         print(f"[错误] 未找到可用的 {short_cmd}。", file=sys.stderr)
         print("  可通过以下任一方式配置后重试:", file=sys.stderr)
         print('    1) mcx-cli init --jlink-path "<JLink 路径>"', file=sys.stderr)
         print('    2) JLINK_EXE="<JLink 路径>" mcx-cli flash', file=sys.stderr)
         print(f"    3) 手动运行: {_format_cmd_display(jlink_disp, args, is_win_exe)}", file=sys.stderr)
-        return 1
-
-    exe_cand = Path(exe_path)
-    if not exe_cand.exists() and shutil.which(exe_path) is None:
-        print(f"[错误] 配置的 J-Link 路径不存在: {exe_path}", file=sys.stderr)
         return 1
 
     if sn_val:
