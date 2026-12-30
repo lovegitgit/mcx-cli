@@ -3,13 +3,14 @@
 import json
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from mcx_cli.utils import atomic_write_text
+from mcx_cli.utils import atomic_write_text, wsl_to_win_path
 
 PROJECT_META_FILENAME = ".mcx-project.json"
 PROJECT_SCHEMA_VERSION = 1
@@ -174,43 +175,155 @@ def _atomic_write_text(target: Path, text: str, newline: str, executable: bool =
     atomic_write_text(target, text, newline=newline, executable=executable)
 
 
+def clean_project_build_dirs(project_root: Path) -> List[str]:
+    """Remove generated build and build_* directories directly under project_root."""
+    removed: List[str] = []
+    if not project_root.is_dir():
+        return removed
+    candidates = [
+        p
+        for p in sorted(project_root.iterdir())
+        if p.is_dir() and (p.name == "build" or p.name.startswith("build_"))
+    ]
+    for dpath in candidates:
+        shutil.rmtree(dpath, ignore_errors=True)
+        removed.append(dpath.name)
+    return removed
+
+
 def update_build_scripts_sdk(
     project_root: Path,
     new_sdk_root: Path,
     new_mcuxsdk_dir: Path,
     win_mcuxsdk_dir: str,
 ) -> List[Path]:
-    """Update SDK paths in build_debug.sh and build_debug.bat if present."""
+    """Update SDK paths in build_*.sh and build_*.bat if present."""
     updated: List[Path] = []
 
-    build_sh = project_root / "build_debug.sh"
-    if build_sh.is_file():
+    for build_sh in sorted(project_root.glob("build_*.sh")):
+        if not build_sh.is_file():
+            continue
         orig_lines = build_sh.read_text(encoding="utf-8", errors="ignore").splitlines()
         new_lines: List[str] = []
+        changed = False
         for line in orig_lines:
             if line.startswith("SDK_ROOT="):
-                new_lines.append(f'SDK_ROOT="{new_sdk_root}"')
+                repl = f'SDK_ROOT="{new_sdk_root}"'
+                changed = changed or (line != repl)
+                new_lines.append(repl)
             elif line.startswith("SDK_DIR="):
-                new_lines.append(f'SDK_DIR="{new_mcuxsdk_dir}"')
+                repl = f'SDK_DIR="{new_mcuxsdk_dir}"'
+                changed = changed or (line != repl)
+                new_lines.append(repl)
             else:
                 new_lines.append(line)
-        body_sh = "\n".join(new_lines) + "\n"
-        _atomic_write_text(build_sh, body_sh, newline="\n", executable=True)
-        updated.append(build_sh)
+        if changed:
+            body_sh = "\n".join(new_lines) + "\n"
+            _atomic_write_text(build_sh, body_sh, newline="\n", executable=True)
+            updated.append(build_sh)
 
-    build_bat = project_root / "build_debug.bat"
-    if build_bat.is_file():
+    for build_bat in sorted(project_root.glob("build_*.bat")):
+        if not build_bat.is_file():
+            continue
         orig_lines = build_bat.read_text(encoding="utf-8", errors="ignore").splitlines()
         new_bat_lines: List[str] = []
+        changed = False
         for line in orig_lines:
             if re.match(r'^set\s+"?SDK_DIR=', line, flags=re.IGNORECASE):
-                new_bat_lines.append(f'set "SDK_DIR={win_mcuxsdk_dir}"')
+                repl = f'set "SDK_DIR={win_mcuxsdk_dir}"'
+                changed = changed or (line != repl)
+                new_bat_lines.append(repl)
             else:
                 new_bat_lines.append(line)
-        body_bat = "\n".join(new_bat_lines) + "\n"
-        _atomic_write_text(build_bat, body_bat, newline="\r\n", executable=False)
-        updated.append(build_bat)
+        if changed:
+            body_bat = "\n".join(new_bat_lines) + "\n"
+            _atomic_write_text(build_bat, body_bat, newline="\r\n", executable=False)
+            updated.append(build_bat)
 
+    return updated
+
+
+def update_ide_configs_sdk(
+    project_root: Path,
+    meta: ProjectMeta,
+    new_sdk_root: Path,
+    new_mcuxsdk_dir: Path,
+) -> List[Path]:
+    """Synchronize SDK paths inside CMakePresets.json, mcux_include.json, and .vscode/*.json."""
+    if meta.export_type == "standalone":
+        return []
+
+    updated: List[Path] = []
+    win_sdk_root_bs = wsl_to_win_path(new_sdk_root, "\\")
+    win_mcux_fs = wsl_to_win_path(new_mcuxsdk_dir, "/")
+
+    def _update_json_file(target: Path, mutator) -> None:
+        if not target.is_file():
+            return
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        if mutator(data):
+            _atomic_write_text(
+                target,
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                newline="\n",
+            )
+            updated.append(target)
+
+    def _mutate_presets(data: dict) -> bool:
+        changed = False
+        new_tc = f"{win_mcux_fs}/cmake/toolchain/toolchain.cmake"
+        cfg_presets = data.get("configurePresets")
+        if isinstance(cfg_presets, list):
+            for preset in cfg_presets:
+                if not isinstance(preset, dict):
+                    continue
+                tc = preset.get("toolchainFile")
+                if isinstance(tc, str) and not tc.startswith("${fileDir}") and tc != new_tc:
+                    preset["toolchainFile"] = new_tc
+                    changed = True
+        return changed
+
+    def _mutate_include(data: dict) -> bool:
+        changed = False
+        cfg_presets = data.get("configurePresets")
+        if isinstance(cfg_presets, list):
+            for preset in cfg_presets:
+                if not isinstance(preset, dict):
+                    continue
+                env_map = preset.get("environment")
+                if isinstance(env_map, dict) and "SdkRootDirPath" in env_map:
+                    if env_map["SdkRootDirPath"] != win_mcux_fs:
+                        env_map["SdkRootDirPath"] = win_mcux_fs
+                        changed = True
+        return changed
+
+    def _mutate_mcux_tools(data: dict) -> bool:
+        sdk_obj = data.get("sdk")
+        if isinstance(sdk_obj, dict) and sdk_obj.get("path") != win_sdk_root_bs:
+            sdk_obj["path"] = win_sdk_root_bs
+            return True
+        return False
+
+    def _mutate_vscode_settings(data: dict) -> bool:
+        if meta.export_type != "repo" or not meta.example_rel_path:
+            return False
+        rel_clean = meta.example_rel_path.replace("\\", "/").strip("/")
+        new_src = f"{win_mcux_fs}/{rel_clean}"
+        cur_src = data.get("cmake.sourceDirectory")
+        if isinstance(cur_src, str) and cur_src != "${workspaceFolder}" and cur_src != new_src:
+            data["cmake.sourceDirectory"] = new_src
+            return True
+        return False
+
+    _update_json_file(project_root / "CMakePresets.json", _mutate_presets)
+    _update_json_file(project_root / "mcux_include.json", _mutate_include)
+    _update_json_file(project_root / ".vscode" / "mcuxpresso-tools.json", _mutate_mcux_tools)
+    _update_json_file(project_root / ".vscode" / "settings.json", _mutate_vscode_settings)
     return updated
 
 
@@ -465,6 +578,14 @@ def migrate_project_dir(
 
     meta = infer_legacy_project_meta(root, sdk_override=sdk_override, default_jobs=default_jobs)
     write_project_meta(root, meta)
+
+    if sdk_override is not None and meta.export_type != "standalone" and meta.sdk_path and meta.sdk_mcuxsdk_dir:
+        new_root = Path(meta.sdk_path)
+        new_mcux = Path(meta.sdk_mcuxsdk_dir)
+        win_mcux = wsl_to_win_path(new_mcux, "\\")
+        update_build_scripts_sdk(root, new_root, new_mcux, win_mcux)
+        update_ide_configs_sdk(root, meta, new_root, new_mcux)
+        clean_project_build_dirs(root)
 
     removed: List[Path] = []
     if clean_legacy:

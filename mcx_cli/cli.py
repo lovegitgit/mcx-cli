@@ -3243,6 +3243,7 @@ def detect_artifact_names(
     out_dir: Path,
     ex: ExampleInfo,
     export_type: str,
+    build_config: str = "debug",
 ) -> Dict[str, str]:
     """Resolve exact ELF/BIN/SREC filenames and artifact directories."""
     default_base = ex.name
@@ -3273,7 +3274,8 @@ def detect_artifact_names(
             except OSError:
                 pass
     else:
-        linux_art_dir = out_dir / "build_debug"
+        cfg_name = (build_config or "debug").strip() or "debug"
+        linux_art_dir = out_dir / f"build_{cfg_name}"
 
     win_art_dir = wsl_to_win_path(linux_art_dir, "\\")
     return {
@@ -3299,12 +3301,13 @@ def write_help_md(
     jobs: int = DEFAULT_JOBS,
     jlink_path: Optional[Path] = None,
     flash: Optional[_FlashHelp] = None,
+    build_config: str = "debug",
 ) -> None:
     """Generate help.md alongside .mcx-project.json with copy-ready fenced code blocks."""
     assert sdk.mcuxsdk_dir is not None
     flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
     device_id = flash.device
-    art = detect_artifact_names(out_dir, ex, export_type)
+    art = detect_artifact_names(out_dir, ex, export_type, build_config=build_config)
     flash_commands = "mcx-cli jlink\nmcx-cli flash\n" if device_id else ""
     set_sdk_md = "mcx-cli set-sdk <SDK_PATH>\n" if export_type != "standalone" else ""
     default_jobs = max(1, jobs)
@@ -3567,7 +3570,8 @@ def write_help_script(
     build_config: str = "debug",
 ) -> None:
     flash = _flash_help(out_dir, sdk, board, ex, jlink_path)
-    art = detect_artifact_names(out_dir, ex, export_type)
+    eff_cfg = (build_config or "debug").strip() or "debug"
+    art = detect_artifact_names(out_dir, ex, export_type, build_config=eff_cfg)
     meta = ProjectMeta(
         root=out_dir,
         export_type=export_type,
@@ -3585,11 +3589,21 @@ def write_help_script(
         jlink_device=flash.device,
         notes=flash.notes,
         default_jobs=max(1, jobs),
-        default_build_config=build_config or "debug",
+        default_build_config=eff_cfg,
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
     write_project_meta(out_dir, meta)
-    write_help_md(out_dir, sdk, board, ex, export_type, jobs=jobs, jlink_path=jlink_path, flash=flash)
+    write_help_md(
+        out_dir,
+        sdk,
+        board,
+        ex,
+        export_type,
+        jobs=jobs,
+        jlink_path=jlink_path,
+        flash=flash,
+        build_config=eff_cfg,
+    )
 
 
 def write_default_gitignore(out_dir: Path) -> None:
@@ -4693,6 +4707,13 @@ def main() -> int:
         help="查看当前导出工程 ELF 的 Flash / RAM 占用（仅导出工程目录内可用）",
     )
     size_parser.add_argument(
+        "-c",
+        "--config",
+        dest="op_config",
+        default=None,
+        help="可选：指定构建配置名称 (如 debug / release / flexspi_nor_debug)",
+    )
+    size_parser.add_argument(
         "--elf",
         default=None,
         help="可选：手动指定 ELF 文件路径",
@@ -4702,6 +4723,13 @@ def main() -> int:
         help="将当前导出工程 ELF 转换为 BIN 文件（仅导出工程目录内可用）",
     )
     bin_parser.add_argument(
+        "-c",
+        "--config",
+        dest="op_config",
+        default=None,
+        help="可选：指定构建配置名称 (如 debug / release / flexspi_nor_debug)",
+    )
+    bin_parser.add_argument(
         "--elf",
         default=None,
         help="可选：手动指定 ELF 文件路径",
@@ -4709,6 +4737,13 @@ def main() -> int:
     jlink_parser = subparsers.add_parser(
         "jlink",
         help="生成/更新 flash.jlink 并打印 J-Link 调用指令（仅导出工程目录内可用）",
+    )
+    jlink_parser.add_argument(
+        "-c",
+        "--config",
+        dest="op_config",
+        default=None,
+        help="可选：指定构建配置名称 (如 debug / release / flexspi_nor_debug)",
     )
     jlink_parser.add_argument(
         "--sn",
@@ -4728,6 +4763,13 @@ def main() -> int:
     flash_parser = subparsers.add_parser(
         "flash",
         help="使用 J-Link 烧录当前导出工程 ELF（支持 S/N 自动绑定与回退）",
+    )
+    flash_parser.add_argument(
+        "-c",
+        "--config",
+        dest="op_config",
+        default=None,
+        help="可选：指定构建配置名称 (如 debug / release / flexspi_nor_debug)",
     )
     flash_parser.add_argument(
         "--sn",
@@ -4874,9 +4916,19 @@ def main() -> int:
         if args.command == "info":
             return cmd_info(meta, config_jlink_path=cfg.jlink_path, armgcc_dir=detect_armgcc_dir())
         if args.command == "size":
-            return cmd_size(meta, armgcc_dir=detect_armgcc_dir(), elf_arg=args.elf)
+            return cmd_size(
+                meta,
+                armgcc_dir=detect_armgcc_dir(),
+                elf_arg=args.elf,
+                build_config=args.op_config,
+            )
         if args.command == "bin":
-            return cmd_bin(meta, armgcc_dir=detect_armgcc_dir(), elf_arg=args.elf)
+            return cmd_bin(
+                meta,
+                armgcc_dir=detect_armgcc_dir(),
+                elf_arg=args.elf,
+                build_config=args.op_config,
+            )
         if args.command == "jlink":
             return cmd_jlink(
                 meta,
@@ -4884,6 +4936,7 @@ def main() -> int:
                 sn=args.sn,
                 reset_sn=args.reset_sn,
                 elf_arg=args.elf,
+                build_config=args.op_config,
             )
         if args.command == "flash":
             return cmd_flash(
@@ -4892,6 +4945,7 @@ def main() -> int:
                 sn=args.sn,
                 reset_sn=args.reset_sn,
                 elf_arg=args.elf,
+                build_config=args.op_config,
             )
         if args.command == "set-sdk":
             return cmd_set_sdk(meta, args.sdk_path, normalize_user_path)

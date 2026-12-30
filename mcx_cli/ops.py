@@ -13,8 +13,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 from mcx_cli.project import (
     PROJECT_META_FILENAME,
     ProjectMeta,
+    clean_project_build_dirs,
     resolve_sdk_paths,
     update_build_scripts_sdk,
+    update_ide_configs_sdk,
     write_project_meta,
 )
 from mcx_cli.toolchain import build_tool_env, resolve_jlink
@@ -25,19 +27,30 @@ def _build_tool_env(armgcc_dir: Optional[Path]) -> Dict[str, str]:
     return build_tool_env(armgcc_dir=armgcc_dir)
 
 
-def _default_elf_path(meta: ProjectMeta) -> Path:
+def _effective_build_config(meta: ProjectMeta, build_config: Optional[str] = None) -> str:
+    cfg = (build_config or meta.default_build_config or "debug").strip()
+    return cfg or "debug"
+
+
+def _default_elf_path(meta: ProjectMeta, build_config: Optional[str] = None) -> Path:
     if meta.export_type == "standalone":
         return meta.root / meta.elf_name
-    return meta.root / "build_debug" / meta.elf_name
+    cfg = _effective_build_config(meta, build_config)
+    return meta.root / f"build_{cfg}" / meta.elf_name
 
 
-def _default_bin_path(meta: ProjectMeta) -> Path:
+def _default_bin_path(meta: ProjectMeta, build_config: Optional[str] = None) -> Path:
     if meta.export_type == "standalone":
         return meta.root / meta.bin_name
-    return meta.root / "build_debug" / meta.bin_name
+    cfg = _effective_build_config(meta, build_config)
+    return meta.root / f"build_{cfg}" / meta.bin_name
 
 
-def find_elf(meta: ProjectMeta, explicit_elf: Optional[str] = None) -> Path:
+def find_elf(
+    meta: ProjectMeta,
+    explicit_elf: Optional[str] = None,
+    build_config: Optional[str] = None,
+) -> Path:
     """Locate the target ELF binary inside the exported project."""
     if explicit_elf:
         cand = Path(explicit_elf).expanduser()
@@ -48,23 +61,56 @@ def find_elf(meta: ProjectMeta, explicit_elf: Optional[str] = None) -> Path:
             return rel_cand.resolve()
         raise FileNotFoundError(f"指定的 ELF 文件不存在: {explicit_elf}")
 
+    if build_config is not None and build_config.strip():
+        cfg = build_config.strip()
+        if meta.export_type == "standalone":
+            sta_elf = _default_elf_path(meta, cfg)
+            if meta.elf_name and sta_elf.is_file():
+                return sta_elf
+            sta_matches = sorted(meta.root.glob("*.elf"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if sta_matches:
+                return sta_matches[0]
+            raise FileNotFoundError(f"未找到 ELF 文件，请先执行 mcx-cli build {cfg} 编译。")
+
+        cfg_dirs = [meta.root / f"build_{cfg}", meta.root / cfg]
+        for cdir in cfg_dirs:
+            if not cdir.is_dir():
+                continue
+            if meta.elf_name and (cdir / meta.elf_name).is_file():
+                return cdir / meta.elf_name
+            matches = sorted(cdir.glob("*.elf"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if matches:
+                return matches[0]
+        raise FileNotFoundError(
+            f"未找到配置 '{cfg}' 的 ELF 文件 (预期目录: build_{cfg})，请先执行 mcx-cli build {cfg}。"
+        )
+
     default_elf = _default_elf_path(meta)
-    if meta.elf_name and default_elf.is_file():
+    if meta.export_type == "standalone" and meta.elf_name and default_elf.is_file():
         return default_elf
+
+    search_dirs: List[Path] = []
+    seen_dirs = set()
+
+    def _add_dir(d: Path) -> None:
+        if d not in seen_dirs and d.is_dir():
+            seen_dirs.add(d)
+            search_dirs.append(d)
+
+    eff_cfg = _effective_build_config(meta)
+    _add_dir(meta.root / f"build_{eff_cfg}")
+    _add_dir(meta.root / eff_cfg)
+    if meta.root.is_dir():
+        for entry in sorted(meta.root.iterdir()):
+            if entry.is_dir() and entry.name.startswith("build_"):
+                _add_dir(entry)
+    for fallback_name in ("build_debug", "debug", "build_release", "release", "build"):
+        _add_dir(meta.root / fallback_name)
+    _add_dir(meta.root)
 
     candidates: List[Path] = []
     seen = set()
-    search_dirs = [
-        meta.root / "build_debug",
-        meta.root / "debug",
-        meta.root / "build_release",
-        meta.root / "release",
-        meta.root / "build",
-        meta.root,
-    ]
     for sdir in search_dirs:
-        if not sdir.is_dir():
-            continue
         for match in sdir.glob("*.elf"):
             if match.is_file() and match not in seen:
                 seen.add(match)
@@ -76,11 +122,24 @@ def find_elf(meta: ProjectMeta, explicit_elf: Optional[str] = None) -> Path:
                 candidates.append(match)
 
     if not candidates:
-        build_hint = "build_debug.bat" if IS_WINDOWS else "./build_debug.sh"
-        raise FileNotFoundError(f"未找到 ELF 文件，请先执行 {build_hint} 编译。")
+        raise FileNotFoundError("未找到 ELF 文件，请先执行 mcx-cli build 编译。")
 
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return candidates[0]
+    named = [p for p in candidates if meta.elf_name and p.name == meta.elf_name]
+    pool = named if named else candidates
+    pool.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    chosen = pool[0]
+
+    if len(pool) > 1 and default_elf.is_file() and chosen.resolve() != default_elf.resolve():
+        try:
+            rel_chosen = chosen.relative_to(meta.root)
+        except ValueError:
+            rel_chosen = chosen
+        print(
+            f"[提示] 检测到多个构建配置产物，已自动选用最新编译的 {rel_chosen} "
+            "(可通过 -c/--config 或 --elf 指定)。",
+            file=sys.stderr,
+        )
+    return chosen
 
 
 def _load_jlink_sn(meta: ProjectMeta, explicit_sn: Optional[str], reset_sn: bool) -> Tuple[str, bool, bool]:
@@ -201,11 +260,7 @@ def cmd_info(
     avail_targets = _available_build_targets(meta, win)
     build_usage = "|".join(avail_targets) if avail_targets else "debug|release"
 
-    rel_elf = (
-        meta.root / meta.elf_name
-        if meta.export_type == "standalone"
-        else meta.root / "build_debug" / meta.elf_name
-    )
+    rel_elf = _default_elf_path(meta)
     rel_bin = _default_bin_path(meta)
 
     sdk_disp = wsl_to_win_path(Path(meta.sdk_path), "\\") if win and meta.sdk_path else meta.sdk_path
@@ -219,15 +274,15 @@ def cmd_info(
         f"  MCX-CLI 工程使用说明 ({meta.example_name})",
         "=" * 72,
         "  快捷子命令 (在导出工程目录内运行):",
-        "    mcx-cli info                       # 显示本说明",
-        "    mcx-cli size [--elf <path>]        # 查看当前编译产物 Flash / RAM 占用",
-        "    mcx-cli bin  [--elf <path>]        # 将当前 ELF 转换为 BIN 文件",
+        "    mcx-cli info                                # 显示本说明",
+        "    mcx-cli size  [-c <cfg>] [--elf <path>]     # 查看当前编译产物 Flash / RAM 占用",
+        "    mcx-cli bin   [-c <cfg>] [--elf <path>]     # 将当前 ELF 转换为 BIN 文件",
     ]
     if meta.jlink_device:
         lines.extend(
             [
-                "    mcx-cli jlink [--sn <SN>|--reset-sn] # 生成 flash.jlink 并显示调用命令",
-                "    mcx-cli flash [--sn <SN>|--reset-sn] # 烧录当前 ELF (首次成功后保存 S/N)",
+                "    mcx-cli jlink [-c <cfg>] [--sn <SN>|--reset-sn] # 生成 flash.jlink 并显示调用命令",
+                "    mcx-cli flash [-c <cfg>] [--sn <SN>|--reset-sn] # 烧录当前 ELF (首次成功后保存 S/N)",
             ]
         )
     if meta.export_type != "standalone":
@@ -303,11 +358,12 @@ def cmd_size(
     meta: ProjectMeta,
     armgcc_dir: Optional[Path] = None,
     elf_arg: Optional[str] = None,
+    build_config: Optional[str] = None,
 ) -> int:
     """Display Flash/RAM usage summary and section details for the project ELF."""
     env = _build_tool_env(armgcc_dir)
     try:
-        elf = find_elf(meta, elf_arg)
+        elf = find_elf(meta, elf_arg, build_config=build_config)
         size_bin = _require_tool("arm-none-eabi-size", env)
     except FileNotFoundError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
@@ -327,22 +383,21 @@ def cmd_bin(
     meta: ProjectMeta,
     armgcc_dir: Optional[Path] = None,
     elf_arg: Optional[str] = None,
+    build_config: Optional[str] = None,
 ) -> int:
     """Convert the project ELF binary into a raw .bin image."""
     env = _build_tool_env(armgcc_dir)
     try:
-        elf = find_elf(meta, elf_arg)
+        elf = find_elf(meta, elf_arg, build_config=build_config)
         objcopy_bin = _require_tool("arm-none-eabi-objcopy", env)
     except FileNotFoundError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1
 
-    default_elf = _default_elf_path(meta)
-    out_bin = (
-        _default_bin_path(meta)
-        if (meta.bin_name and elf.resolve() == default_elf.resolve())
-        else elf.with_suffix(".bin")
-    )
+    if meta.bin_name and meta.elf_name and elf.name == meta.elf_name:
+        out_bin = elf.parent / meta.bin_name
+    else:
+        out_bin = elf.with_suffix(".bin")
     res = subprocess.run([objcopy_bin, "-O", "binary", str(elf), str(out_bin)], env=env)
     if res.returncode != 0:
         return res.returncode
@@ -357,6 +412,7 @@ def cmd_jlink(
     sn: Optional[str] = None,
     reset_sn: bool = False,
     elf_arg: Optional[str] = None,
+    build_config: Optional[str] = None,
 ) -> int:
     """Generate/update flash.jlink and display the J-Link Commander invocation."""
     if not meta.jlink_device:
@@ -364,7 +420,7 @@ def cmd_jlink(
         return 1
 
     try:
-        elf = find_elf(meta, elf_arg)
+        elf = find_elf(meta, elf_arg, build_config=build_config)
     except FileNotFoundError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1
@@ -451,6 +507,7 @@ def cmd_flash(
     sn: Optional[str] = None,
     reset_sn: bool = False,
     elf_arg: Optional[str] = None,
+    build_config: Optional[str] = None,
 ) -> int:
     """Flash the target ELF using J-Link Commander with live output and S/N persistence."""
     if not meta.jlink_device:
@@ -458,7 +515,7 @@ def cmd_flash(
         return 1
 
     try:
-        elf = find_elf(meta, elf_arg)
+        elf = find_elf(meta, elf_arg, build_config=build_config)
     except FileNotFoundError as exc:
         print(f"[错误] {exc}", file=sys.stderr)
         return 1
@@ -509,13 +566,7 @@ def cmd_flash(
 
 
 def _clean_build_dirs(project_root: Path) -> List[str]:
-    """Remove generated build and build_* directories directly under project_root."""
-    removed: List[str] = []
-    candidates = [p for p in sorted(project_root.iterdir()) if p.is_dir() and (p.name == "build" or p.name.startswith("build_"))]
-    for dpath in candidates:
-        shutil.rmtree(dpath, ignore_errors=True)
-        removed.append(dpath.name)
-    return removed
+    return clean_project_build_dirs(project_root)
 
 
 def cmd_set_sdk(
@@ -540,6 +591,7 @@ def cmd_set_sdk(
     meta.sdk_mcuxsdk_dir = str(new_mcux)
     meta_path = write_project_meta(meta.root, meta)
     updated_scripts = update_build_scripts_sdk(meta.root, new_root, new_mcux, win_mcux)
+    updated_ide = update_ide_configs_sdk(meta.root, meta, new_root, new_mcux)
     cleaned = _clean_build_dirs(meta.root)
 
     print(f">>> 已更新 {meta_path}:")
@@ -549,6 +601,10 @@ def cmd_set_sdk(
         print(">>> 已同步构建脚本:")
         for sp in updated_scripts:
             print(f"    - {sp}")
+    if updated_ide:
+        print(">>> 已同步 VS Code / CMakePresets 配置:")
+        for ip in updated_ide:
+            print(f"    - {ip}")
     if cleaned:
         print(f">>> 已自动清理旧 SDK 构建缓存: {', '.join(cleaned)}")
     print("[提示] 现在可直接运行 mcx-cli build 重新编译。")
@@ -593,16 +649,16 @@ def cmd_build(
     else:
         eff_type = build_type
 
+    env = _build_tool_env(armgcc_dir)
     if not reconfigure and eff_type != "all":
         ninja_dir = meta.root if meta.export_type == "standalone" else (meta.root / f"build_{eff_type}")
         if (ninja_dir / "build.ninja").is_file():
             cache_mismatch = False
-            if meta.export_type == "standalone" and build_type is not None:
+            if meta.export_type == "standalone":
                 cached_type = _read_cmake_build_type(ninja_dir)
                 if cached_type and cached_type.lower() != eff_type.lower():
                     cache_mismatch = True
             if not cache_mismatch:
-                env = _build_tool_env(armgcc_dir)
                 ninja_bin = shutil.which("ninja.exe" if win else "ninja", path=env["PATH"]) or shutil.which(
                     "ninja", path=env["PATH"]
                 )
@@ -642,11 +698,11 @@ def cmd_build(
         cmd = [bash_bin, str(script_path)]
     if jobs is not None:
         cmd.extend(["-j", str(jobs)])
-    return subprocess.run(cmd, cwd=str(meta.root)).returncode
+    return subprocess.run(cmd, cwd=str(meta.root), env=env).returncode
 
 
 def cmd_clean(meta: ProjectMeta) -> int:
-    """Clean build artifacts via clean script or remove standard build directories."""
+    """Clean build artifacts via clean script and remove all build / build_* directories."""
     win = IS_WINDOWS
     script_path = meta.root / ("clean.bat" if win else "clean.sh")
     if script_path.is_file():
@@ -655,16 +711,40 @@ def cmd_clean(meta: ProjectMeta) -> int:
             if win
             else [shutil.which("bash") or "bash", str(script_path)]
         )
-        return subprocess.run(cmd, cwd=str(meta.root)).returncode
+        rc = subprocess.run(cmd, cwd=str(meta.root)).returncode
+        # Sweep any custom build_<config> directories left behind by older clean scripts
+        extra_removed = _clean_build_dirs(meta.root)
+        if extra_removed:
+            print(f">>> Cleaned additional build directories: {', '.join(extra_removed)}")
+        return rc
 
-    removed: List[str] = []
-    for dname in ("build_debug", "build_release", "build"):
-        dpath = meta.root / dname
-        if dpath.exists():
-            shutil.rmtree(dpath, ignore_errors=True)
-            removed.append(dname)
+    removed = _clean_build_dirs(meta.root)
+    if meta.export_type == "standalone":
+        sta_dirs = ("CMakeFiles", "debug", "release")
+        sta_files = (
+            "CMakeCache.txt",
+            "cmake_install.cmake",
+            "build.ninja",
+            "rules.ninja",
+            ".ninja_deps",
+            ".ninja_log",
+            "Makefile",
+            "build_log.txt",
+            "output.map",
+        )
+        for dname in sta_dirs:
+            dp = meta.root / dname
+            if dp.is_dir():
+                shutil.rmtree(dp, ignore_errors=True)
+                removed.append(dname)
+        for fname in sta_files:
+            fp = meta.root / fname
+            if fp.is_file():
+                fp.unlink(missing_ok=True)
+                removed.append(fname)
+
     if removed:
-        print(f">>> Cleaned build directories: {', '.join(removed)}")
+        print(f">>> Cleaned build artifacts: {', '.join(removed)}")
     else:
         print(">>> No build directories to clean.")
     return 0
