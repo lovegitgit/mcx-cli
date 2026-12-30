@@ -16,6 +16,7 @@ import csv
 import hashlib
 import json
 import locale
+import logging
 import os
 import re
 import shlex
@@ -25,7 +26,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -57,7 +57,25 @@ from mcx_cli.toolchain import (
     find_jlink_executable,
     resolve_jlink,
 )
-from mcx_cli.utils import IS_WINDOWS, atomic_write_text, is_wsl, normalize_user_path, wsl_to_win_path
+from mcx_cli.tui_base import (
+    char_display_width,
+    clear_screen,
+    pad_to_width,
+    safe_addstr,
+    str_display_width,
+    truncate_to_width,
+    wrap_paragraph_lines as _wrap_paragraph_lines,
+    wrap_single_line as _wrap_single_line,
+    wrap_text_to_width as _wrap_text_to_width,
+)
+from mcx_cli.utils import (
+    IS_WINDOWS,
+    atomic_write_text,
+    is_wsl,
+    normalize_user_path,
+    path_to_wsl_posix,
+    wsl_to_win_path,
+)
 
 DEFAULT_SDK_PATH = Path("D:/NXP/mcuxpresso-sdk") if IS_WINDOWS else Path("/mnt/d/NXP/mcuxpresso-sdk")
 SDKS_ROOT_PATH = Path("D:/NXP/SDKS") if IS_WINDOWS else Path("/mnt/d/NXP/SDKS")
@@ -181,154 +199,6 @@ class ExportPlan:
     out_dir: Path
     jobs: int = DEFAULT_JOBS
     build_config: str = "debug"
-
-
-# ---------------------------------------------------------------------------
-# Display width helpers (safe UTF-8 / CJK truncation for curses)
-# ---------------------------------------------------------------------------
-
-def char_display_width(ch: str) -> int:
-    if unicodedata.east_asian_width(ch) in ("W", "F"):
-        return 2
-    return 1
-
-
-def str_display_width(text: str) -> int:
-    return sum(char_display_width(c) for c in text)
-
-
-def truncate_to_width(text: str, max_width: int) -> str:
-    if max_width <= 0:
-        return ""
-    width = 0
-    out: List[str] = []
-    for ch in text:
-        w = char_display_width(ch)
-        if width + w > max_width:
-            if max_width >= 3 and width >= 2:
-                while out and width + 3 > max_width:
-                    removed = out.pop()
-                    width -= char_display_width(removed)
-                out.append("...")
-            break
-        out.append(ch)
-        width += w
-    return "".join(out)
-
-
-def _wrap_single_line(
-    line: str,
-    max_width: int,
-    max_lines: Optional[int] = None,
-    ellipsis_on_truncate: bool = False,
-) -> List[str]:
-    """Wrap a single line of text to max_width columns."""
-    if not line or max_width <= 0 or (max_lines is not None and max_lines <= 0):
-        return []
-
-    lines: List[str] = []
-    pos = 0
-    n = len(line)
-    while pos < n and (max_lines is None or len(lines) < max_lines):
-        if lines:
-            while pos < n and line[pos] == " ":
-                pos += 1
-            if pos >= n:
-                break
-
-        if ellipsis_on_truncate and max_lines is not None and len(lines) == max_lines - 1:
-            lines.append(truncate_to_width(line[pos:], max_width))
-            break
-
-        width = 0
-        end = pos
-        last_space = -1
-        while end < n:
-            ch = line[end]
-            cw = char_display_width(ch)
-            if width + cw > max_width:
-                break
-            if ch == " ":
-                last_space = end
-            width += cw
-            end += 1
-
-        if end == n:
-            lines.append(line[pos:])
-            break
-
-        if last_space > pos:
-            lines.append(line[pos:last_space])
-            pos = last_space + 1
-        elif end > pos:
-            lines.append(line[pos:end])
-            pos = end
-        else:
-            lines.append(line[pos : pos + 1])
-            pos += 1
-    return lines
-
-
-def _wrap_text_to_width(text: str, max_width: int, max_lines: int) -> List[str]:
-    """Wrap text to fit within max_width columns across at most max_lines lines."""
-    cleaned = " ".join(text.split())
-    return _wrap_single_line(cleaned, max_width, max_lines=max_lines, ellipsis_on_truncate=True)
-
-
-def _wrap_paragraph_lines(text: str, max_width: int) -> List[str]:
-    """Wrap multi-line text to max_width columns without truncation, preserving blank lines."""
-    if not text or max_width <= 0:
-        return []
-    out: List[str] = []
-    for raw_line in text.splitlines():
-        stripped = raw_line.rstrip()
-        if not stripped:
-            out.append("")
-        else:
-            out.extend(_wrap_single_line(stripped, max_width))
-    return out
-
-
-def pad_to_width(text: str, target_width: int) -> str:
-    """Truncate or right-pad text using CJK display width instead of str len."""
-    if target_width <= 0:
-        return ""
-    clipped = truncate_to_width(text, target_width)
-    pad = max(0, target_width - str_display_width(clipped))
-    return clipped + (" " * pad)
-
-
-def clear_screen(stdscr) -> None:
-    """Clear curses screen; force full redraw on Windows PDCurses to prevent wide-char ghosts."""
-    if IS_WINDOWS:
-        stdscr.clear()
-    else:
-        stdscr.erase()
-
-
-def _prepare_addstr_text(text: str, avail: int) -> str:
-    """Clip text to avail display columns and compensate for PDCurses wide-char length bias on Windows."""
-    clipped = truncate_to_width(text.replace("\n", " ").replace("\r", ""), avail)
-    if IS_WINDOWS:
-        wide_extra = str_display_width(clipped) - len(clipped)
-        if wide_extra > 0:
-            pad = min(wide_extra, max(0, avail - len(clipped)))
-            clipped += " " * pad
-    return clipped
-
-
-def safe_addstr(stdscr, y: int, x: int, text: str, attr: int = 0) -> None:
-    max_y, max_x = stdscr.getmaxyx()
-    if y < 0 or y >= max_y or x < 0 or x >= max_x:
-        return
-    avail = max_x - x - 1
-    if avail <= 0:
-        return
-    out = _prepare_addstr_text(text, avail)
-    try:
-        stdscr.addstr(y, x, out, attr)
-    except curses.error:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -2498,6 +2368,26 @@ def _win_bat_jobs_and_armgcc_header(default_jobs: int, parse_build_type: bool = 
     )
 
 
+_POSIX_ARMGCC_PROBE_BLOCK = (
+    'if [ -z "${ARMGCC_DIR:-}" ]; then\n'
+    '  for cand in /opt/arm-gnu-toolchain-* "$HOME"/toolchains/arm-gnu-toolchain-* '
+    '"$HOME"/opt/arm-gnu-toolchain-* "$HOME"/.mcuxpressotools/arm-gnu-toolchain-*; do\n'
+    '    if [ -x "$cand/bin/arm-none-eabi-gcc" ]; then\n'
+    '      ARMGCC_DIR="$cand"\n'
+    "      export ARMGCC_DIR\n"
+    "    fi\n"
+    "  done\n"
+    "fi\n"
+)
+
+
+def _write_lf_script(path: Path, text: str) -> None:
+    normalized = text.replace("\r\n", "\n")
+    path.write_bytes(normalized.encode("utf-8"))
+    if not IS_WINDOWS:
+        path.chmod(0o755)
+
+
 def write_build_scripts_for_repo_or_freestanding(
     out_dir: Path,
     sdk: SdkInfo,
@@ -2507,129 +2397,116 @@ def write_build_scripts_for_repo_or_freestanding(
     jobs: int = DEFAULT_JOBS,
     build_config: str = "debug",
 ) -> None:
+    """Generate both Windows (.bat, CRLF) and Linux/WSL2 (.sh, LF) scripts for cross-platform sharing."""
     assert sdk.mcuxsdk_dir is not None
     default_jobs = max(1, jobs)
-
-    if IS_WINDOWS:
-        win_sdk_dir = wsl_to_win_path(sdk.mcuxsdk_dir, "\\")
-        win_rel_path = ex.rel_path.replace("/", "\\")
-        app_src_win = f"%SDK_DIR%\\{win_rel_path}" if export_type == "repo" else "%SCRIPT_DIR%"
-        core_opt = f"-Dcore_id={ex.core_id} " if ex.core_id else ""
-        extra_cmake = f"-- {core_opt}" if core_opt else ""
-        py_cmd = "python"
-        build_debug_bat = (
-            _win_bat_jobs_and_armgcc_header(default_jobs, parse_build_type=True)
-            + 'set "SCRIPT_DIR=%~dp0"\n'
-            + 'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"\n'
-            + f'set "SDK_DIR={win_sdk_dir}"\n'
-            + f'set "BOARD={board}"\n'
-            + f'set "BUILD_DIR=%SCRIPT_DIR%\\build_%BUILD_TYPE%"\n'
-            + f'echo ^>^>^> Building {ex.name} ({export_type}) [%BUILD_TYPE%] using -j%JOBS% ...\n'
-            + 'cd /d "%SDK_DIR%" || exit /b 1\n'
-            + f'{py_cmd} -m west build -b "%BOARD%" "{app_src_win}" -d "%BUILD_DIR%" --toolchain armgcc --config "%BUILD_TYPE%" "-o=-j%JOBS%" {extra_cmake}\n'
-            + "if errorlevel 1 exit /b %errorlevel%\n"
-            + 'echo ^>^>^> Build finished: %BUILD_DIR%\n'
-        )
-        build_release_bat = (
-            "@echo off\n"
-            'call "%~dp0build_debug.bat" release %*\n'
-        )
-        clean_bat = (
-            "@echo off\n"
-            "setlocal\n"
-            'set "SCRIPT_DIR=%~dp0"\n'
-            'if exist "%SCRIPT_DIR%build_debug" rmdir /s /q "%SCRIPT_DIR%build_debug"\n'
-            'if exist "%SCRIPT_DIR%build_release" rmdir /s /q "%SCRIPT_DIR%build_release"\n'
-            'if exist "%SCRIPT_DIR%build" rmdir /s /q "%SCRIPT_DIR%build"\n'
-            "echo ^>^>^> Cleaned build directories.\n"
-        )
-        for fname, body in (
-            ("build_debug.bat", build_debug_bat),
-            ("build_release.bat", build_release_bat),
-            ("clean.bat", clean_bat),
-        ):
-            _write_crlf_text(out_dir / fname, body)
-        if build_config and build_config not in ("debug", "release"):
-            custom_bat = f'@echo off\ncall "%~dp0build_debug.bat" {build_config} %*\n'
-            _write_crlf_text(out_dir / f"build_{build_config}.bat", custom_bat)
-        return
-
-    app_src = "${SDK_DIR}/" + ex.rel_path if export_type == "repo" else "${SCRIPT_DIR}"
     core_opt = f"-Dcore_id={ex.core_id} " if ex.core_id else ""
     extra_cmake = f"-- {core_opt}" if core_opt else ""
 
-    build_debug = f"""#!/usr/bin/env bash
-set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-SDK_ROOT="{sdk.path}"
-SDK_DIR="{sdk.mcuxsdk_dir}"
-BOARD="{board}"
-CORE_ID="{ex.core_id}"
-JOBS="${{MCX_CLI_JOBS:-{default_jobs}}}"
-BUILD_TYPE="debug"
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -j)
-      if [ $# -ge 2 ]; then
-        JOBS="$2"
-        shift 2
-        continue
-      fi
-      ;;
-    -j*)
-      JOBS="${{1#-j}}"
-      shift
-      continue
-      ;;
-    *)
-      BUILD_TYPE="$1"
-      ;;
-  esac
-  shift
-done
-
-export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"
-
-if [ -z "${{ARMGCC_DIR:-}}" ]; then
-  for cand in "$HOME/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi" "$HOME/toolchains/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi"; do
-    if [ -x "$cand/bin/arm-none-eabi-gcc" ]; then
-      export ARMGCC_DIR="$cand"
-      break
-    fi
-  done
-fi
-[ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
-[ -d "$HOME/.pyenv/shims" ] && export PATH="$HOME/.pyenv/shims:$PATH"
-[ -n "${{ARMGCC_DIR:-}}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"
-
-BUILD_DIR="$SCRIPT_DIR/build_${{BUILD_TYPE}}"
-
-echo ">>> Building {ex.name} ({export_type}) [$BUILD_TYPE] using -j$JOBS ..."
-cd "$SDK_DIR"
-west build -b "$BOARD" "{app_src}" -d "$BUILD_DIR" --toolchain armgcc --config "$BUILD_TYPE" -o="-j${{JOBS}}" {extra_cmake}
-echo ">>> Build finished: $BUILD_DIR"
-"""
-    build_release = """#!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec "$SCRIPT_DIR/build_debug.sh" release "$@"
-"""
-    clean_sh = """#!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-rm -rf "$SCRIPT_DIR/build_debug" "$SCRIPT_DIR/build_release" "$SCRIPT_DIR/build"
-echo ">>> Cleaned build directories."
-"""
+    # 1. Windows .bat scripts (CRLF)
+    win_sdk_dir = wsl_to_win_path(sdk.mcuxsdk_dir, "\\")
+    win_rel_path = ex.rel_path.replace("/", "\\")
+    app_src_win = f"%SDK_DIR%\\{win_rel_path}" if export_type == "repo" else "%SCRIPT_DIR%"
+    build_debug_bat = (
+        _win_bat_jobs_and_armgcc_header(default_jobs, parse_build_type=True)
+        + 'set "SCRIPT_DIR=%~dp0"\n'
+        + 'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"\n'
+        + f'set "SDK_DIR={win_sdk_dir}"\n'
+        + f'set "BOARD={board}"\n'
+        + f'set "BUILD_DIR=%SCRIPT_DIR%\\build_%BUILD_TYPE%"\n'
+        + f'echo ^>^>^> Building {ex.name} ({export_type}) [%BUILD_TYPE%] using -j%JOBS% ...\n'
+        + 'cd /d "%SDK_DIR%" || exit /b 1\n'
+        + f'python -m west build -b "%BOARD%" "{app_src_win}" -d "%BUILD_DIR%" --toolchain armgcc --config "%BUILD_TYPE%" "-o=-j%JOBS%" {extra_cmake}\n'
+        + "if errorlevel 1 exit /b %errorlevel%\n"
+        + 'echo ^>^>^> Build finished: %BUILD_DIR%\n'
+    )
+    build_release_bat = (
+        "@echo off\n"
+        'call "%~dp0build_debug.bat" release %*\n'
+    )
+    clean_bat = (
+        "@echo off\n"
+        "setlocal\n"
+        'set "SCRIPT_DIR=%~dp0"\n'
+        'if exist "%SCRIPT_DIR%build" rmdir /s /q "%SCRIPT_DIR%build"\n'
+        'for /d %%D in ("%SCRIPT_DIR%build_*") do rmdir /s /q "%%~fD"\n'
+        "echo ^>^>^> Cleaned build directories.\n"
+    )
     for fname, body in (
-        ("build_debug.sh", build_debug),
-        ("build_release.sh", build_release),
+        ("build_debug.bat", build_debug_bat),
+        ("build_release.bat", build_release_bat),
+        ("clean.bat", clean_bat),
+    ):
+        _write_crlf_text(out_dir / fname, body)
+    if build_config and build_config not in ("debug", "release"):
+        custom_bat = f'@echo off\ncall "%~dp0build_debug.bat" {build_config} %*\n'
+        _write_crlf_text(out_dir / f"build_{build_config}.bat", custom_bat)
+
+    # 2. Linux / WSL2 .sh scripts (LF + executable)
+    posix_sdk_root = path_to_wsl_posix(sdk.path)
+    posix_sdk_dir = path_to_wsl_posix(sdk.mcuxsdk_dir)
+    app_src = "${SDK_DIR}/" + ex.rel_path if export_type == "repo" else "${SCRIPT_DIR}"
+
+    build_debug_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n\n"
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        f'SDK_ROOT="{posix_sdk_root}"\n'
+        f'SDK_DIR="{posix_sdk_dir}"\n'
+        f'BOARD="{board}"\n'
+        f'CORE_ID="{ex.core_id}"\n'
+        f'JOBS="${{MCX_CLI_JOBS:-{default_jobs}}}"\n'
+        'BUILD_TYPE="debug"\n\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        "    -j)\n"
+        "      if [ $# -ge 2 ]; then\n"
+        '        JOBS="$2"\n'
+        "        shift 2\n"
+        "        continue\n"
+        "      fi\n"
+        "      ;;\n"
+        "    -j*)\n"
+        '      JOBS="${1#-j}"\n'
+        "      shift\n"
+        "      continue\n"
+        "      ;;\n"
+        "    *)\n"
+        '      BUILD_TYPE="$1"\n'
+        "      ;;\n"
+        "  esac\n"
+        "  shift\n"
+        "done\n\n"
+        'export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"\n\n'
+        + _POSIX_ARMGCC_PROBE_BLOCK
+        + '[ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"\n'
+        '[ -d "$HOME/.pyenv/shims" ] && export PATH="$HOME/.pyenv/shims:$PATH"\n'
+        '[ -n "${ARMGCC_DIR:-}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"\n\n'
+        'BUILD_DIR="$SCRIPT_DIR/build_${BUILD_TYPE}"\n\n'
+        f'echo ">>> Building {ex.name} ({export_type}) [$BUILD_TYPE] using -j$JOBS ..."\n'
+        'cd "$SDK_DIR"\n'
+        f'west build -b "$BOARD" "{app_src}" -d "$BUILD_DIR" --toolchain armgcc --config "$BUILD_TYPE" -o="-j${{JOBS}}" {extra_cmake}\n'
+        'echo ">>> Build finished: $BUILD_DIR"\n'
+    )
+    build_release_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'exec "$SCRIPT_DIR/build_debug.sh" release "$@"\n'
+    )
+    clean_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'rm -rf "$SCRIPT_DIR/build" "$SCRIPT_DIR"/build_*\n'
+        'echo ">>> Cleaned build directories."\n'
+    )
+    for fname, body in (
+        ("build_debug.sh", build_debug_sh),
+        ("build_release.sh", build_release_sh),
         ("clean.sh", clean_sh),
     ):
-        target = out_dir / fname
-        target.write_text(body, encoding="utf-8")
-        target.chmod(0o755)
+        _write_lf_script(out_dir / fname, body)
     if build_config and build_config not in ("debug", "release"):
         custom_sh = (
             "#!/usr/bin/env bash\n"
@@ -2637,39 +2514,38 @@ echo ">>> Cleaned build directories."
             'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
             f'exec "$SCRIPT_DIR/build_debug.sh" {shlex.quote(build_config)} "$@"\n'
         )
-        custom_path = out_dir / f"build_{build_config}.sh"
-        custom_path.write_text(custom_sh, encoding="utf-8")
-        custom_path.chmod(0o755)
+        _write_lf_script(out_dir / f"build_{build_config}.sh", custom_sh)
 
 
 def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
-    """Ensure standalone scripts run ninja with -j$JOBS / -j%JOBS% and auto-detect ARMGCC_DIR."""
+    """Enhance both Windows (.bat) and Linux/WSL2 (.sh) standalone build scripts with -j and ARMGCC_DIR."""
     default_jobs = max(1, jobs)
-    if IS_WINDOWS:
-        bat_header = _win_bat_jobs_and_armgcc_header(default_jobs, parse_build_type=False)
-        for bat_path in sorted(out_dir.glob("build_*.bat")):
-            if not bat_path.is_file():
-                continue
-            try:
-                content = bat_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
-                if 'set "JOBS=' not in content and re.search(r"(?mi)(?:^|\s)ninja(?:\.exe)?\b", content):
-                    content = re.sub(r"(?i)^@echo\s+off\s*\n", "", content, count=1)
-                    content = re.sub(r"(?mi)(^|[ \t])ninja(?:\.exe)?\b(?!\s+-j)", r"\1ninja -j%JOBS%", content)
-                    _write_crlf_text(bat_path, bat_header + content)
-            except OSError:
-                pass
 
-        if not any(out_dir.glob("build_*.bat")) and (out_dir / "CMakeLists.txt").is_file():
-            fallback_bat = (
-                bat_header
-                + 'cd /d "%~dp0" || exit /b 1\n'
-                + 'cmake -G "Ninja" -DCMAKE_BUILD_TYPE=debug -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain/toolchain.cmake .\n'
-                + "if errorlevel 1 exit /b %errorlevel%\n"
-                + "ninja -j%JOBS% 2> build_log.txt\n"
-            )
-            _write_crlf_text(out_dir / "build_debug.bat", fallback_bat)
-        return
+    # 1. Enhance or create Windows .bat scripts
+    bat_header = _win_bat_jobs_and_armgcc_header(default_jobs, parse_build_type=False)
+    for bat_path in sorted(out_dir.glob("build_*.bat")):
+        if not bat_path.is_file():
+            continue
+        try:
+            content = bat_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+            if 'set "JOBS=' not in content and re.search(r"(?mi)(?:^|\s)ninja(?:\.exe)?\b", content):
+                content = re.sub(r"(?i)^@echo\s+off\s*\n", "", content, count=1)
+                content = re.sub(r"(?mi)(^|[ \t])ninja(?:\.exe)?\b(?!\s+-j)", r"\1ninja -j%JOBS%", content)
+                _write_crlf_text(bat_path, bat_header + content)
+        except OSError:
+            pass
 
+    if not any(out_dir.glob("build_*.bat")) and (out_dir / "CMakeLists.txt").is_file():
+        fallback_bat = (
+            bat_header
+            + 'cd /d "%~dp0" || exit /b 1\n'
+            + 'cmake -G "Ninja" -DCMAKE_BUILD_TYPE=debug -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain/toolchain.cmake .\n'
+            + "if errorlevel 1 exit /b %errorlevel%\n"
+            + "ninja -j%JOBS% 2> build_log.txt\n"
+        )
+        _write_crlf_text(out_dir / "build_debug.bat", fallback_bat)
+
+    # 2. Enhance or create Linux / WSL2 .sh scripts
     jobs_parse_block = (
         f'JOBS="${{MCX_CLI_JOBS:-{default_jobs}}}"\n'
         'while [ $# -gt 0 ]; do\n'
@@ -2700,18 +2576,13 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
                 header_inject = (
                     "#!/bin/sh\n"
                     + jobs_parse_block
-                    + 'if [ -z "${ARMGCC_DIR:-}" ]; then\n'
-                    '  for cand in "$HOME/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi" "$HOME/toolchains/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi"; do\n'
-                    '    [ -x "$cand/bin/arm-none-eabi-gcc" ] && export ARMGCC_DIR="$cand" && break\n'
-                    "  done\n"
-                    "fi\n"
-                    '[ -n "${ARMGCC_DIR:-}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"\n'
+                    + _POSIX_ARMGCC_PROBE_BLOCK
+                    + '[ -n "${ARMGCC_DIR:-}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"\n'
                     '[ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"\n'
                 )
                 content = re.sub(r"^#!/bin/(ba)?sh\s*\n", header_inject, content, count=1)
                 content = re.sub(r"(?m)(^|[ \t])ninja\b(?!\s+-j)", r'\1ninja -j"$JOBS"', content)
-                sh_path.write_text(content, encoding="utf-8")
-                sh_path.chmod(0o755)
+                _write_lf_script(sh_path, content)
         except OSError:
             pass
 
@@ -2721,20 +2592,14 @@ def enhance_standalone_scripts(out_dir: Path, jobs: int = DEFAULT_JOBS) -> None:
             "set -euo pipefail\n"
             'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
             + jobs_parse_block
-            + 'if [ -z "${ARMGCC_DIR:-}" ]; then\n'
-            '  for cand in "$HOME/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi" "$HOME/toolchains/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi"; do\n'
-            '    [ -x "$cand/bin/arm-none-eabi-gcc" ] && export ARMGCC_DIR="$cand" && break\n'
-            "  done\n"
-            "fi\n"
-            '[ -n "${ARMGCC_DIR:-}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"\n'
+            + _POSIX_ARMGCC_PROBE_BLOCK
+            + '[ -n "${ARMGCC_DIR:-}" ] && export PATH="$ARMGCC_DIR/bin:$PATH"\n'
             '[ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"\n'
             'cd "$SCRIPT_DIR"\n'
             'cmake -G "Ninja" -DCMAKE_BUILD_TYPE=debug -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain/toolchain.cmake .\n'
             'ninja -j"$JOBS" 2>&1 | tee build_log.txt\n'
         )
-        p = out_dir / "build_debug.sh"
-        p.write_text(script, encoding="utf-8")
-        p.chmod(0o755)
+        _write_lf_script(out_dir / "build_debug.sh", script)
 
 
 # ---------------------------------------------------------------------------
@@ -3307,8 +3172,10 @@ def write_help_md(
     assert sdk.mcuxsdk_dir is not None
     flash = flash or _flash_help(out_dir, sdk, board, ex, jlink_path)
     device_id = flash.device
-    art = detect_artifact_names(out_dir, ex, export_type, build_config=build_config)
+    eff_cfg = (build_config or "debug").strip() or "debug"
+    art = detect_artifact_names(out_dir, ex, export_type, build_config=eff_cfg)
     flash_commands = "mcx-cli jlink\nmcx-cli flash\n" if device_id else ""
+    mem_md = "mcx-cli mem\nmcx-cli mem --check\n" if export_type != "repo" else ""
     set_sdk_md = "mcx-cli set-sdk <SDK_PATH>\n" if export_type != "standalone" else ""
     default_jobs = max(1, jobs)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -3396,6 +3263,7 @@ def write_help_md(
             "mcx-cli clean\n"
             "mcx-cli bin\n"
             "mcx-cli size\n"
+            f"{mem_md}"
             f"{flash_commands}"
             f"{set_sdk_md}"
             "```\n\n"
@@ -3494,6 +3362,7 @@ def write_help_md(
             "mcx-cli clean\n"
             "mcx-cli bin\n"
             "mcx-cli size\n"
+            f"{mem_md}"
             f"{flash_commands}"
             f"{set_sdk_md}"
             "```\n\n"
@@ -3675,14 +3544,22 @@ def init_git_repo(
     board: str,
     ex: ExampleInfo,
     export_type: str,
+    allow_auto_commit: bool = True,
 ) -> None:
-    """Initialize a Git repo in out_dir and create an initial baseline commit if none exists."""
+    """Initialize a Git repo in out_dir and create an initial baseline commit if safe."""
     if shutil.which("git") is None:
         print("[警告] 未检测到 git，跳过 Git 初始化。")
         return
 
     if (out_dir / ".git").exists():
         print("[信息] 目标目录已存在 Git 仓库，跳过 git init 与自动提交（请使用 git status 查看变更）。")
+        return
+
+    if not allow_auto_commit:
+        print(
+            "[安全提示] 目标目录在导出前已包含既有文件，已写入 .gitignore 但跳过自动 git init / git commit，"
+            "避免误提交目录内原有无关文件。"
+        )
         return
 
     def _run_git(args: List[str]) -> subprocess.CompletedProcess:
@@ -3749,6 +3626,10 @@ def run_west_api(argv: List[str], cwd: Path, env: Dict[str, str]) -> int:
     ver = str(WEST_VERSION)
     orig_cwd = os.getcwd()
     orig_env = dict(os.environ)
+    orig_sys_path = list(sys.path)
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    orig_level = root_logger.level
     app: Optional[WestApp] = None
     rc = 0
     t0 = time.monotonic()
@@ -3775,6 +3656,9 @@ def run_west_api(argv: List[str], cwd: Path, env: Dict[str, str]) -> int:
         os.chdir(orig_cwd)
         os.environ.clear()
         os.environ.update(orig_env)
+        sys.path[:] = orig_sys_path
+        root_logger.handlers[:] = orig_handlers
+        root_logger.setLevel(orig_level)
         elapsed = time.monotonic() - t0
         topdir = app.topdir if app is not None and app.topdir else cwd
         print(f">>> west API ({ver}) 完成: topdir={topdir}, rc={rc}, 耗时={elapsed:.2f}s")
@@ -3793,6 +3677,7 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
     jobs = max(1, plan.jobs)
     build_config = (plan.build_config or "debug").strip() or "debug"
     env = build_tool_env(jobs)
+    had_preexisting_files = out_dir.is_dir() and any(out_dir.iterdir())
     out_dir.mkdir(parents=True, exist_ok=True)
     src_arg = ex.rel_path
 
@@ -3805,11 +3690,11 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             out_dir, sdk, board, ex, "repo", jobs=jobs, jlink_path=jlink_path, build_config=build_config
         )
         write_default_gitignore(out_dir)
-        init_git_repo(out_dir, sdk, board, ex, "repo")
+        init_git_repo(out_dir, sdk, board, ex, "repo", allow_auto_commit=not had_preexisting_files)
         return True
 
     if export_type == "freestanding":
-        if any(out_dir.iterdir()):
+        if had_preexisting_files:
             print(f"[信息] 复用/覆盖目标目录: {out_dir}")
         west_argv = [
             "export_app",
@@ -3835,7 +3720,7 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             out_dir, sdk, board, ex, "freestanding", jobs=jobs, jlink_path=jlink_path, build_config=build_config
         )
         write_default_gitignore(out_dir)
-        init_git_repo(out_dir, sdk, board, ex, "freestanding")
+        init_git_repo(out_dir, sdk, board, ex, "freestanding", allow_auto_commit=not had_preexisting_files)
         return True
 
     if export_type == "standalone":
@@ -3892,7 +3777,7 @@ def execute_export(plan: ExportPlan, jlink_path: Optional[Path] = None) -> bool:
             out_dir, sdk, board, ex, "standalone", jobs=jobs, jlink_path=jlink_path, build_config=build_config
         )
         write_default_gitignore(out_dir)
-        init_git_repo(out_dir, sdk, board, ex, "standalone")
+        init_git_repo(out_dir, sdk, board, ex, "standalone", allow_auto_commit=not had_preexisting_files)
         return True
 
     print(f"[错误] 未知导出类型: {export_type}")
@@ -4425,9 +4310,20 @@ def run_export(
 
     chosen_ex = matches[0]
     avail_configs = discover_build_configs(chosen_sdk, chosen_board, chosen_ex)
-    eff_config = build_config.strip() if build_config and build_config.strip() else (
-        "debug" if "debug" in avail_configs else avail_configs[0]
-    )
+    if build_config and build_config.strip():
+        req_cfg = build_config.strip()
+        matched_cfg = next((c for c in avail_configs if c == req_cfg), None) or next(
+            (c for c in avail_configs if c.lower() == req_cfg.lower()), None
+        )
+        if matched_cfg is None:
+            print(
+                f"[错误] 例程 '{chosen_ex.name}' ({chosen_board}) 不支持构建配置 '{req_cfg}' "
+                f"(可用配置: {', '.join(avail_configs)})。"
+            )
+            return 1
+        eff_config = matched_cfg
+    else:
+        eff_config = "debug" if "debug" in avail_configs else avail_configs[0]
     out_dir = (
         normalize_user_path(out_dir_arg).resolve()
         if out_dir_arg

@@ -4,7 +4,6 @@ import copy
 import curses
 import os
 import sys
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -28,6 +27,7 @@ from mcx_cli.linker import (
     validate_region_attr,
 )
 from mcx_cli.project import ProjectMeta
+from mcx_cli.tui_base import char_display_width, clear_screen, fit_width, safe_addstr
 from mcx_cli.utils import IS_WINDOWS
 
 EDIT_COLS = ("attr", "origin", "length", "end")
@@ -63,42 +63,9 @@ def _compute_table_layout() -> Tuple[Dict[str, Tuple[int, int]], str]:
 
 _CELL_SPECS, _TABLE_HEADER = _compute_table_layout()
 
-
-def _char_w(ch: str) -> int:
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-
-
-def _fit_width(text: str, max_width: int, pad: bool = False) -> str:
-    if max_width <= 0:
-        return ""
-    out: List[str] = []
-    w = 0
-    for ch in text.replace("\n", " ").replace("\r", ""):
-        cw = _char_w(ch)
-        if w + cw > max_width:
-            if max_width >= 3:
-                while out and w + 3 > max_width:
-                    w -= _char_w(out.pop())
-                out.append("...")
-                w += 3
-            break
-        out.append(ch)
-        w += cw
-    s = "".join(out)
-    return s + (" " * max(0, max_width - w)) if pad else s
-
-
-def _safe_add(stdscr, y: int, x: int, text: str, attr: int = 0) -> None:
-    max_y, max_x = stdscr.getmaxyx()
-    if y < 0 or y >= max_y or x < 0 or x >= max_x:
-        return
-    avail = max_x - x - 1
-    if avail <= 0:
-        return
-    try:
-        stdscr.addstr(y, x, _fit_width(text, avail), attr)
-    except curses.error:
-        pass
+_char_w = char_display_width
+_fit_width = fit_width
+_safe_add = safe_addstr
 
 
 def _block_usage_lines(doc: LinkerDocument, hw: HardwareConstraints, bar_width: int = 28) -> List[str]:
@@ -184,12 +151,14 @@ def print_memory_report(
     doc: LinkerDocument,
     hw: HardwareConstraints,
     issues: List[ValidationIssue],
+    total_candidates: int = 1,
 ) -> int:
     """Print non-interactive Flash/RAM memory layout summary and validation report."""
     ro_tag = f" [只读: {doc.readonly_reason}]" if doc.is_readonly else " [可编辑]"
+    multi_hint = f" (共检测到 {total_candidates} 个 .ld，可通过 mcx-cli mem <path> 指定)" if total_candidates > 1 else ""
     print("=" * 98)
     print(f"MCX-CLI Memory Layout — {hw.device_name}{ro_tag}")
-    print(f"  链接脚本 : {doc.path}")
+    print(f"  链接脚本 : {doc.path}{multi_hint}")
     if hw.source:
         print(f"  硬件约束 : {hw.source}")
     if hw.flash_sector_size > 0:
@@ -533,7 +502,7 @@ def _is_dirty_vs_saved(doc: LinkerDocument, saved_snap: _EditSnapshot) -> bool:
 
 def _show_message(stdscr, title: str, lines: List[str], is_error: bool = False) -> None:
     curses.curs_set(0)
-    stdscr.erase()
+    clear_screen(stdscr)
     max_y, max_x = stdscr.getmaxyx()
     color = curses.color_pair(5) if is_error else curses.color_pair(3)
     _safe_add(stdscr, 0, 1, title, curses.A_BOLD | color)
@@ -553,7 +522,7 @@ def _select_linker_dialog(
     idx = 0
     curses.curs_set(0)
     while True:
-        stdscr.erase()
+        clear_screen(stdscr)
         max_y, max_x = stdscr.getmaxyx()
         _safe_add(stdscr, 0, 1, "MCX-CLI — 选择要查看/编辑的链接脚本 (.ld)", curses.A_BOLD | curses.color_pair(1))
         _safe_add(stdscr, 1, 1, "操作: [↑/↓] 选择  [Enter] 打开  [q/ESC] 退出", curses.color_pair(4))
@@ -729,7 +698,7 @@ def _run_mem_tui(
         warnings = [i for i in issues if i.severity == "warning"]
         status_map = _region_status_map(issues)
 
-        stdscr.erase()
+        clear_screen(stdscr)
         max_y, max_x = stdscr.getmaxyx()
         ro_label = f"[只读: {doc.readonly_reason}]" if doc.is_readonly else "[NORMAL]"
         dirty_label = " [+] *未保存*" if dirty else ""
@@ -741,7 +710,12 @@ def _run_mem_tui(
             f"MCX-CLI Memory Layout — {hw.device_name} ({meta.export_type}) {ro_label}{dirty_label}{undo_info}",
             curses.A_BOLD | curses.color_pair(1),
         )
-        _safe_add(stdscr, 1, 1, f"  脚本: {doc.path}")
+        multi_ld_note = (
+            f"  (共 {len(candidates)} 个 .ld，可用 mcx-cli mem <path> 指定)"
+            if len(candidates) > 1
+            else ""
+        )
+        _safe_add(stdscr, 1, 1, f"  脚本: {doc.path}{multi_ld_note}")
 
         y = 2
         for bline in _block_usage_lines(doc, hw, bar_width=24):
@@ -1033,7 +1007,7 @@ def cmd_mem(
         doc = parse_linker_file(chosen, meta.root, build_config=meta.default_build_config)
         mark_initial_chip_bounds(doc, hw)
         issues = validate_layout(doc, hw)
-        return print_memory_report(doc, hw, issues)
+        return print_memory_report(doc, hw, issues, total_candidates=len(candidates))
 
     if "ESCDELAY" not in os.environ:
         os.environ["ESCDELAY"] = "25"

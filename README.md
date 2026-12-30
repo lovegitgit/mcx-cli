@@ -10,8 +10,8 @@
 
 - **双平台原生支持（Windows + Linux/WSL2）**：
   - 安装 `mcx-cli` wheel 后在 Linux 与 Windows 均可直接运行。
-  - **Linux/WSL2 端导出**：生成 `build_debug.sh`、`build_release.sh`、`clean.sh`、`.mcx-project.json` 与 `help.md`（通过 `mcx-cli` 统一提供工程子命令，支持 Linux `JLinkExe` 和 WSL2 调用 Windows `JLink.exe`）。
-  - **Windows 端导出**：生成/增强 `build_debug.bat`、`build_release.bat`、`clean.bat`、`.mcx-project.json` 与 `help.md`（仅保留纯 Windows 路径，内置 `ARMGCC_DIR` 自动探测与配置提醒）。
+  - **跨平台双套脚本同时导出**：无论在 Linux/WSL2 还是 Windows 导出，均同时生成/增强 `build_debug.sh` / `build_debug.bat`、`build_release.sh` / `build_release.bat`、`clean.sh` / `clean.bat`、`.mcx-project.json` 与 `help.md`，同一工程在 Windows 与 WSL2 间切换或跨机共享可直接编译。
+  - **原生 WSL2 跨系统烧录**：通过 `mcx-cli` 统一提供工程子命令，支持 Linux `JLinkExe` 和 WSL2 直接调用 Windows `JLink.exe`。
 - **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
 - **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64），内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
 - **三种导出模式 & 清晰目录命名**：自动按 `<board>_<example>_<type>` 命名默认输出目录：
@@ -148,10 +148,10 @@ Linux / WSL2 依次检查 `JLINK_EXE`、`PATH` 中的 Commander、`jlink_path` �
 mcx-cli info             # 查看工程信息、编译方法、J-Link 烧录命令与开发板文档
 mcx-cli build [-r]       # 智能编译（已有 build.ninja 直接调 ninja；改 .ld 后加 -r/--reconfigure 生效，支持 -j N）
 mcx-cli clean            # 清理构建产物
-mcx-cli size             # 查看 Flash / RAM 占用汇总及各段大小
-mcx-cli bin              # 将当前 ELF 转换为 BIN 文件
-mcx-cli jlink            # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
-mcx-cli flash            # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
+mcx-cli size [-c <CFG>]  # 查看 Flash / RAM 占用汇总及各段大小（多构建配置自动选最新，或用 -c 指定）
+mcx-cli bin [-c <CFG>]   # 将当前 ELF 转换为 BIN 文件
+mcx-cli jlink [-c <CFG>] # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
+mcx-cli flash [-c <CFG>] # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
 mcx-cli set-sdk <PATH>   # 更新 repo / freestanding 工程绑定的 SDK 路径（支持跨机器拷贝）
 mcx-cli mem [--check]      # 在当前终端交互编辑 .ld（hjkl/方向键, i+ESC, u撤销/U一键还原, :w/:wq/:x/:q/:q!）
 mcx-cli migrate          # 将旧版 mcx-cli 导出的工程迁移至 .mcx-project.json 体系

@@ -68,6 +68,17 @@ def normalize_user_path(raw: str) -> Path:
     return Path(s).expanduser()
 
 
+def path_to_wsl_posix(path: Path) -> str:
+    """Convert a Windows drive path (D:\\foo) or POSIX path into a WSL/Linux POSIX path string."""
+    raw_s = str(path)
+    m_win = re.match(r"^([a-zA-Z]):(?:[\\/](.*))?$", raw_s)
+    if m_win:
+        drive = m_win.group(1).lower()
+        rest = (m_win.group(2) or "").replace("\\", "/").strip("/")
+        return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+    return path.as_posix()
+
+
 def wsl_to_win_path(path: Path, slash: str = "/") -> str:
     """Convert a POSIX or WSL2 /mnt/<drive> path into a Windows-formatted path string."""
     raw_s = str(path)
