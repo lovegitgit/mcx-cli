@@ -46,9 +46,10 @@ dependencies = [
 mcx-cli = "mcx_cli.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/xtralove/mcx-cli"
-Repository = "https://github.com/xtralove/mcx-cli"
-Changelog = "https://github.com/xtralove/mcx-cli/blob/main/CHANGELOG.md"
+Homepage = "https://gitlab.com/solonobita/mcx-cli"
+Repository = "https://gitlab.com/solonobita/mcx-cli"
+Documentation = "https://gitlab.com/solonobita/mcx-cli/-/blob/main/ENV_SETUP.md"
+Changelog = "https://gitlab.com/solonobita/mcx-cli/-/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "mcx_cli/__init__.py"

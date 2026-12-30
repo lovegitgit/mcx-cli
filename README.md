@@ -2,7 +2,7 @@
 
 `mcx-cli` 是一个跨平台（**Linux / WSL2 & Windows**）的 NXP MCUXpresso SDK 命令行交互式工程检索、导出与构建辅助工具。它通过终端 TUI 快速完成 SDK 扫描、Board/Example 检索与工程导出，摆脱大型 IDE 启动与索引卡顿，并自动生成对应平台的编译脚本、烧录辅助脚本、VS Code 兼容配置与干净的 Git 基线。
 
-> **底层环境部署**：Linux / WSL2 可直接运行 `mcx-cli setup-env --dry-run` 预览或一键部署编译工具链；Windows 使用 MCUXpresso Installer 安装工具链后按提示配置 `ARMGCC_DIR` 与 `PATH` 即可。
+> **底层环境部署**：Linux / WSL2 可直接运行 `mcx-cli setup-env --dry-run` 预览或一键部署编译工具链，手动配置与架构说明见 [ENV_SETUP.md](https://gitlab.com/solonobita/mcx-cli/-/blob/main/ENV_SETUP.md)；Windows 使用 MCUXpresso Installer 安装工具链后按提示配置 `ARMGCC_DIR` 与 `PATH` 即可。
 
 ---
 
@@ -222,4 +222,4 @@ mcx-cli/
 
 ## License
 
-本项目采用 [MIT License](LICENSE) 开源；执行 `.ld` 链接脚本修改与 J-Link 烧录操作前，请结合目标 MCU 硬件手册自行核对存储器边界与固件配置。
+本项目采用 [MIT License](https://gitlab.com/solonobita/mcx-cli/-/blob/main/LICENSE) 开源；执行 `.ld` 链接脚本修改与 J-Link 烧录操作前，请结合目标 MCU 硬件手册自行核对存储器边界与固件配置。
