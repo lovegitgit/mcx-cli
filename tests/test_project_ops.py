@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from mcx_cli.ops import cmd_build, cmd_clean, cmd_set_sdk, find_elf
+from mcx_cli.ops import _build_jlink_args, cmd_build, cmd_clean, cmd_set_sdk, find_elf
 from mcx_cli.project import ProjectMeta, load_project_meta, migrate_project_dir, write_project_meta
 from mcx_cli.utils import IS_WINDOWS, normalize_user_path, wsl_to_win_path
 
@@ -172,6 +172,17 @@ class ProjectOpsTests(unittest.TestCase):
                 rc = cmd_build(meta, reconfigure=True, armgcc_dir=tc)
             self.assertEqual(rc, 0)
             self.assertEqual(dump_file.read_text(encoding="utf-8"), str(tc))
+
+    def test_build_jlink_args_omits_nogui_when_sn_unbound(self) -> None:
+        meta = ProjectMeta(root=Path("."), export_type="standalone", jlink_device="KW47B42ZB7_M33_0")
+        args_unbound = _build_jlink_args(meta, "", "flash.jlink")
+        self.assertNotIn("-NoGui", args_unbound)
+        self.assertNotIn("-SelectEmuBySN", args_unbound)
+
+        args_bound = _build_jlink_args(meta, "123456789", "flash.jlink")
+        self.assertIn("-SelectEmuBySN", args_bound)
+        self.assertIn("123456789", args_bound)
+        self.assertIn("-NoGui", args_bound)
 
 
 if __name__ == "__main__":

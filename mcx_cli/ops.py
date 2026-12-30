@@ -208,8 +208,8 @@ def _build_jlink_args(meta: ProjectMeta, sn: str, script_arg: str) -> List[str]:
         "1",
     ]
     if sn:
-        args.extend(["-SelectEmuBySN", sn])
-    args.extend(["-NoGui", "1", "-ExitOnError", "1", "-CommandFile", script_arg])
+        args.extend(["-SelectEmuBySN", sn, "-NoGui", "1"])
+    args.extend(["-ExitOnError", "1", "-CommandFile", script_arg])
     return args
 
 
