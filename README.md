@@ -13,12 +13,13 @@
   - **跨平台双套脚本同时导出**：无论在 Linux/WSL2 还是 Windows 导出，均同时生成/增强 `build_debug.sh` / `build_debug.bat`、`build_release.sh` / `build_release.bat`、`clean.sh` / `clean.bat`、`.mcx-project.json` 与 `help.md`，同一工程在 Windows 与 WSL2 间切换或跨机共享可直接编译。
   - **原生 WSL2 跨系统烧录**：通过 `mcx-cli` 统一提供工程子命令，支持 Linux `JLinkExe` 和 WSL2 直接调用 Windows `JLink.exe`。
 - **毫秒级例程检索**：首次扫描 SDK 时并行解析 `example.yml` 并生成 SQLite 缓存（`<sdk_root>/.mcx_cli_index.db`，只读目录回退至 `~/.cache/mcx-cli/`），后续打开即秒级加载。
-- **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64），内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
+- **6 步无闪烁 TUI 向导 & 主题定制**：支持板卡/例程不区分大小写模糊过滤、动态调整并行编译线程 `-j`（1~64）与构建配置 `--config`，内置 `dark`（高对比度白字蓝底）、`auto`、`light`、`classic` 四套配色主题，支持在 `mcx-cli init` 中实时变色预览或在 `config.json` 中自定义颜色。
+- **内置 Vim 风格 TUI 编辑器**：提供 `mcx-cli config` 编辑全局配置 `~/.mcx-cli/config.json`，以及 `mcx-cli mem` 查看并安全修改工程 `.ld` 链接脚本的 Flash/RAM 分区布局（含芯片硬件边界校验、双向反推计算与撤销/重做）。
 - **三种导出模式 & 清晰目录命名**：自动按 `<board>_<example>_<type>` 命名默认输出目录：
   - `repo` (`_rp`)：零拷贝直接引用原 SDK；
   - `freestanding` (`_fs`)：调用 `west export_app` 拷贝应用源码并引用 SDK 驱动/库；
   - `standalone` (`_sta`)：调用 `west build -t standalone_project` 原地生成完全脱离 SDK 的独立工程。
-- **开箱即用 Git 基线**：导出完成后自动生成仅针对编译产物与中间文件的 `.gitignore`，并执行 `git init` -> `git add -A` -> `git commit`（默认分支 `main`）建立干净基线，方便后续通过 `git diff` 追踪修改。
+- **开箱即用 Git 基线**：导出完成后自动生成仅针对编译产物与中间文件的 `.gitignore`，并在全新目录中执行 `git init` -> `git add -A` -> `git commit`（默认分支 `main`）建立干净基线，方便后续通过 `git diff` 追踪修改；若复用既有非空目录（`--force`），则仅写入 `.gitignore` 而跳过自动 `git init` / `git commit`，避免误提交无关文件。
 - **IDE 兼容**：自动生成 `.vscode/`（`mcuxpresso-tools.json`、`settings.json`、`c_cpp_properties.json`、`tasks.json`、`launch.json`）、`CMakePresets.json` 与 `mcux_include.json`。
 
 ---
@@ -72,30 +73,46 @@ mcx-cli init
 # 非交互式一键配置（自动扫描深度 <= 2 的 SDK 目录）
 mcx-cli init /mnt/d/NXP/SDK --default-sdk /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC -j 24
 
+# 单项非交互修改已有配置（保留原 SDK 路径）
+mcx-cli init --theme auto -j 24
+
 # 查看当前配置与识别到的 SDK 列表
 mcx-cli init --show
 ```
 
-### 2. 环境自检（`mcx-cli --check`）
+### 2. 可视化配置管理（`mcx-cli config`）
+
+在终端中以内置 Vim 风格 TUI 查看并修改 `~/.mcx-cli/config.json`（无需依赖本机 `vim`，支持 `j/k/↑/↓` 移动、`i/Enter` 编辑、`theme`/`colors.*` 实时变色预览、`a` 新增 SDK 搜索路径、`d` 删除/清除、`u/Ctrl+R` 撤销/重做、`U` 一键还原、`?` 查看校验详情、`:w/:wq/:x/:q/:q!/:e!` 命令操作；编辑阶段修改暂存内存，执行 `:w` / `:wq` / `:x` 时再统一校验合法性并原子写盘）：
+
+```bash
+mcx-cli config          # 打开 Vim 风格交互配置编辑器
+mcx-cli config --show   # 非交互查看当前配置与扫描到的 SDK
+mcx-cli config --path   # 查看配置文件路径
+```
+
+### 3. 环境自检（`mcx-cli --check`）
 
 ```bash
 mcx-cli --check
 ```
 
-确认输出中的 `ARMGCC_DIR`、`ninja`、`ruby`、SDK 列表与 SQLite 缓存均已就绪。
+检查 `ARMGCC_DIR`、`cmake`、`ninja`、`ruby`（可选）、`jlink`（可选）、`west`、已发现 SDK 列表及默认 SDK 的 SQLite 缓存耗时；若核心编译依赖缺失则返回非 `0` 退出码。
 
-### 3. 启动导出向导
+### 4. 启动导出向导与非交互导出（`mcx-cli` / `mcx-cli export`）
 
 ```bash
 mcx-cli                # 启动 6 步交互式导出向导
 mcx-cli -j 24          # 本次覆盖默认编译/导出并行度为 -j24
 mcx-cli --theme auto   # 本次临时切换 TUI 主题（dark / auto / light / classic）
 mcx-cli --refresh      # 强制重建当前选中 SDK 的 SQLite 例程索引缓存
+
+# 非交互一键导出（支持 --config 指定配置、--force 复用既有非空目录）
+mcx-cli export -b kw47loc -e hello_world -t standalone --config debug -j 24
 ```
 
-### 4. TUI 配色主题与自定义颜色
+### 5. TUI 配色主题与自定义颜色
 
-除 `mcx-cli init` 交互向导中的实时变色预览外，也可通过命令行或编辑 `~/.mcx-cli/config.json`（Windows 为 `%USERPROFILE%\.mcx-cli\config.json`）定制：
+除在 `mcx-cli config`（推荐，实时变色预览）或 `mcx-cli init` 中配置外，也可通过命令行或直接编辑 `~/.mcx-cli/config.json`（Windows 为 `%USERPROFILE%\.mcx-cli\config.json`）定制：
 
 ```bash
 # 持久化切换默认主题
@@ -126,7 +143,7 @@ mcx-cli init --theme auto
 3. **选择 Example**：关键字即时过滤（`Ctrl+R` 可强制重建索引，`ESC` 回退）；
 4. **选择导出类型**：`repo` / `freestanding` / `standalone`；
 5. **设置导出目录**：默认 `<当前目录>/<board>_<example>_<rp|fs|sta>`；
-6. **汇总确认**：按 `j` 调整线程数，按 `Enter` / `y` 完成导出。
+6. **汇总确认**：按 `j` 调整线程数，按 `c` 切换构建配置（`--config`），按 `Enter` / `y` 完成导出。
 
 ---
 
@@ -145,16 +162,16 @@ Linux / WSL2 依次检查 `JLINK_EXE`、`PATH` 中的 Commander、`jlink_path` �
 ### 通用 `mcx-cli` 工程子命令（Windows / Linux / WSL2）
 
 ```bash
-mcx-cli info             # 查看工程信息、编译方法、J-Link 烧录命令与开发板文档
-mcx-cli build [-r]       # 智能编译（已有 build.ninja 直接调 ninja；改 .ld 后加 -r/--reconfigure 生效，支持 -j N）
-mcx-cli clean            # 清理构建产物
-mcx-cli size [-c <CFG>]  # 查看 Flash / RAM 占用汇总及各段大小（多构建配置自动选最新，或用 -c 指定）
-mcx-cli bin [-c <CFG>]   # 将当前 ELF 转换为 BIN 文件
-mcx-cli jlink [-c <CFG>] # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
-mcx-cli flash [-c <CFG>] # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
-mcx-cli set-sdk <PATH>   # 更新 repo / freestanding 工程绑定的 SDK 路径（支持跨机器拷贝）
-mcx-cli mem [--check]      # 在当前终端交互编辑 .ld（hjkl/方向键, i+ESC, u撤销/U一键还原, :w/:wq/:x/:q/:q!）
-mcx-cli migrate          # 将旧版 mcx-cli 导出的工程迁移至 .mcx-project.json 体系
+mcx-cli info                   # 查看工程信息、编译方法、J-Link 烧录命令与开发板文档
+mcx-cli build [-r]             # 智能编译（已有 build.ninja 直接调 ninja；改 .ld 后加 -r/--reconfigure 生效，支持 -j N）
+mcx-cli clean                  # 清理构建产物（通配清理所有 build / build_* 构建目录）
+mcx-cli size [-c <CFG>]        # 查看 Flash / RAM 占用汇总及各段大小（多构建配置自动选最新，或用 -c 指定）
+mcx-cli bin [-c <CFG>]         # 将当前 ELF 转换为 BIN 文件
+mcx-cli jlink [-c <CFG>]       # 一键生成 flash.jlink 烧录脚本并提示调用指令（支持 --sn / --reset-sn）
+mcx-cli flash [-c <CFG>]       # 生成 flash.jlink 并直接调用 J-Link 烧录（WSL2 自动调用 Windows JLink.exe）
+mcx-cli set-sdk <PATH>         # 更新 repo / freestanding 工程绑定的 SDK 路径并同步构建脚本与 VS Code/CMakePresets
+mcx-cli mem [--check]          # 在当前终端交互编辑 .ld（hjkl/方向键, i+ESC, u撤销/U一键还原, :w/:wq/:x/:q/:q!）
+mcx-cli migrate [--sdk <PATH>] # 将旧版工程迁移至 .mcx-project.json（传 --sdk 时同步更新脚本与 IDE 预设）
 ```
 
 > 以上子命令通过向上查找 `.mcx-project.json` 定位当前工程，**仅在导出工程目录内可用**；未安装 `mcx-cli` 的机器仍可直接运行 `build_debug.sh` / `build_debug.bat`、`build_release` 与 `clean` 脚本独立编译。
@@ -181,6 +198,7 @@ mcx-cli/
 │   ├── utils.py             # 跨平台原子文件写入与 WSL2/Windows 路径转换辅助函数
 │   ├── toolchain.py         # ArmGCC/Ruby/CMake/Ninja 环境组装与 J-Link 统一探测
 │   ├── config.py            # 用户全局配置 (~/.mcx-cli/config.json) 容错读取与原子持久化
+│   ├── config_tui.py        # ~/.mcx-cli/config.json Vim 风格终端配置编辑器 (mcx-cli config)
 │   ├── sdk_index.py         # SDK 扫描、example.yml 解析、SQLite 缓存指纹与模糊匹配
 │   ├── tui_base.py          # Curses CJK 宽字符排版、自动换行与 Windows PDCurses 渲染补偿
 │   ├── wizard_tui.py        # 6 步交互式工程导出向导与实时配色预览 TUI

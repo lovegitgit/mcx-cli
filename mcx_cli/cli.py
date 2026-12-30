@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from mcx_cli.config import load_config as _load_config, save_config as _save_config
+from mcx_cli.config_tui import cmd_config
 from mcx_cli.exporter import (
     detect_artifact_names,
     detect_board_device_id,
@@ -800,6 +801,20 @@ def main() -> int:
         default=None,
         help='设置写入配置的 J-Link 可执行文件或安装目录路径 (输入 "" 或 clear 可清除)',
     )
+    config_parser = subparsers.add_parser(
+        "config",
+        help="使用内置 Vim 风格 TUI 编辑 ~/.mcx-cli/config.json 配置",
+    )
+    config_parser.add_argument(
+        "--show",
+        action="store_true",
+        help="非交互查看当前配置与扫描到的 SDK 列表",
+    )
+    config_parser.add_argument(
+        "--path",
+        action="store_true",
+        help="打印 ~/.mcx-cli/config.json 配置文件路径",
+    )
     subparsers.add_parser(
         "setup-env",
         add_help=False,
@@ -1159,6 +1174,9 @@ def main() -> int:
             jlink_path=args.jlink_path,
             show_only=args.show,
         )
+
+    if args.command == "config":
+        return cmd_config(config_file=CONFIG_FILE, show_only=args.show, path_only=args.path)
 
     if args.command == "export":
         export_jobs = args.export_jobs if args.export_jobs is not None else args.jobs

@@ -86,7 +86,7 @@ python3 -m pip install west PyYAML
 python3 -m pip install -r /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC/mcuxsdk/scripts/requirements.txt
 ```
 
-> **注意**：`mcx-cli` 内部统一使用 `sys.executable -m west` 调用当前 Python 环境的 `west`，避免误调用 `~/.local/bin/west` 残留的旧版 Python 3.8 脚本。
+> **注意**：`mcx-cli` 内部在导出阶段通过 `WestApp` Python API 在同进程直接调用当前 Python 3.10+ 环境的 `west`，避免误调用 `~/.local/bin/west` 残留的旧版 Python 3.8 脚本。
 
 ### 3.4 安装原生 CMake（`3.30.x` / `3.31.x`）与 Ninja（`1.12.1`）
 
