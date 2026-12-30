@@ -8,7 +8,7 @@
 
 | 组件 | 推荐 / 已验证版本 | 最低要求 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **OS** | Ubuntu (WSL2 / 原生 Linux) | Linux x86_64 | 构建宿主环境 |
+| **OS** | Ubuntu (WSL2 / 原生 Linux) | Linux x86_64 / aarch64 | 构建宿主环境 |
 | **Arm GNU Toolchain** | `14.2.Rel1` (`gcc 14.2.1`) | 随 SDK 版本而定 | 交叉编译器 (`arm-none-eabi-gcc`) |
 | **Python** | `3.10+` / `3.11.4` (`pyenv`) | `>= 3.10` | 运行 `mcx-cli`、`west`、Kconfig（`west` 依赖 `Path.is_relative_to`，不可用 3.8） |
 | **West** | `v1.5.0` | `>= 1.2` | MCUXpresso SDK 构建与工程导出核心 |
@@ -60,7 +60,7 @@ sudo apt install -y \
 
 ### 3.2 安装 Arm GNU Toolchain `14.2.Rel1`
 
-下载官方 `arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz` 并解压到 `~/opt/`：
+下载官方 `arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi.tar.xz`（ARM64 / `aarch64` 主机替换为 `arm-gnu-toolchain-14.2.rel1-aarch64-arm-none-eabi.tar.xz`）并解压到 `~/opt/`：
 
 ```bash
 mkdir -p ~/opt
@@ -89,6 +89,8 @@ python3 -m pip install -r /mnt/d/NXP/SDK/SDK_26_03_00_KW47-LOC/mcuxsdk/scripts/r
 > **注意**：`mcx-cli` 内部在导出阶段通过 `WestApp` Python API 在同进程直接调用当前 Python 3.10+ 环境的 `west`，避免误调用 `~/.local/bin/west` 残留的旧版 Python 3.8 脚本。
 
 ### 3.4 安装原生 CMake（`3.30.x` / `3.31.x`）与 Ninja（`1.12.1`）
+
+> ARM64 / `aarch64` 主机请将下方的 `cmake-3.31.12-linux-x86_64.tar.gz` 替换为 `cmake-3.31.12-linux-aarch64.tar.gz`，`ninja-linux.zip` 替换为 `ninja-linux-aarch64.zip`。
 
 ```bash
 # 1. 安装原生 CMake 二进制到 /usr/local（避开 Ubuntu 20.04 旧版 3.16.3，也与 pyenv 解耦）
@@ -170,6 +172,8 @@ mcx-cli --check
 ## 4. Windows 环境部署（极简方式）
 
 Windows 端无需手动编译工具链，直接下载并运行 NXP 官方 **MCUXpresso Installer** 安装所需工具链组件（Arm GNU Toolchain、CMake、Ninja、Ruby 等）即可。
+
+> **Windows on ARM (WoA) 说明**：NXP 目前暂未提供原生 Windows ARM64 版 MCUXpresso Installer，在 Snapdragon 等 WoA 设备上安装程序及工具链会通过 Windows 内置 x64 转译层（Prism）运行；如追求原生编译性能，建议在该类设备的 **WSL2 (`aarch64`)** 中运行 `mcx-cli setup-env` 部署原生 ARM64 工具链。
 
 **需要手动补配的环境变量**：MCUXpresso Installer **不会自动配置 `ARMGCC_DIR`**，也未做说明；如需在命令行编译、手动使用 `arm-none-eabi-objcopy` 转 `.bin` 或使用 `arm-none-eabi-size` 查看 Flash/RAM 占用，请配置 `ARMGCC_DIR` 并把 `%ARMGCC_DIR%\bin` 加入 `PATH`（通常位于 `%USERPROFILE%\.mcuxpressotools\arm-gnu-toolchain-*`）：
 

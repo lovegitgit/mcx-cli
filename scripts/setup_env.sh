@@ -43,6 +43,8 @@ KEEP_TMP=0
 DRY_RUN=0
 
 # Runtime state
+HOST_ARCH=""
+NINJA_ASSET=""
 PYENV_BIN=""
 PYTHON_BIN=""
 USE_PYENV=0
@@ -127,8 +129,23 @@ parse_args() {
         esac
     done
 
+    case "$(uname -m)" in
+        x86_64|amd64)
+            HOST_ARCH="x86_64"
+            NINJA_ASSET="ninja-linux.zip"
+            ;;
+        aarch64|arm64)
+            HOST_ARCH="aarch64"
+            NINJA_ASSET="ninja-linux-aarch64.zip"
+            ;;
+        *)
+            log_error "Unsupported Linux host architecture: $(uname -m) (supported: x86_64, aarch64)"
+            exit 1
+            ;;
+    esac
+
     PREFIX_BIN="${INSTALL_PREFIX%/}/bin"
-    ARMGCC_DIR="${TOOLCHAIN_DIR%/}/arm-gnu-toolchain-${ARMGCC_VERSION}-x86_64-arm-none-eabi"
+    ARMGCC_DIR="${TOOLCHAIN_DIR%/}/arm-gnu-toolchain-${ARMGCC_VERSION}-${HOST_ARCH}-arm-none-eabi"
 }
 
 cleanup() {
@@ -485,7 +502,7 @@ step_5_ninja() {
         log_info "Found Ninja ${ninja_ver} (< ${MIN_NINJA_VERSION}); upgrading to ${NINJA_VERSION}..."
     fi
 
-    local url="https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/ninja-linux.zip"
+    local url="https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/${NINJA_ASSET}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
         log_info "[DRY-RUN] Download ${url} -> ${BUILD_TMP_DIR}/ninja && install -m 0755 ninja ${PREFIX_BIN}/ninja"
         return 0
@@ -495,8 +512,8 @@ step_5_ninja() {
     mkdir -p "${BUILD_TMP_DIR}/ninja"
     (
         cd "${BUILD_TMP_DIR}/ninja"
-        wget -q "$url" -O ninja-linux.zip
-        unzip -oq ninja-linux.zip
+        wget -q "$url" -O "${NINJA_ASSET}"
+        unzip -oq "${NINJA_ASSET}"
         run_privileged "$PREFIX_BIN" mkdir -p "$PREFIX_BIN"
         run_privileged "$PREFIX_BIN" install -m 0755 ninja "${PREFIX_BIN}/ninja"
     )
@@ -511,7 +528,7 @@ step_6_armgcc() {
         return 0
     fi
 
-    local tarball="arm-gnu-toolchain-${ARMGCC_VERSION}-x86_64-arm-none-eabi.tar.xz"
+    local tarball="arm-gnu-toolchain-${ARMGCC_VERSION}-${HOST_ARCH}-arm-none-eabi.tar.xz"
     local url="https://developer.arm.com/-/media/Files/downloads/gnu/${ARMGCC_VERSION}/binrel/${tarball}"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
