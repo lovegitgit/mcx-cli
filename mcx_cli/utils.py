@@ -5,9 +5,31 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
+
+
+def atomic_write_text(
+    target: Path,
+    text: str,
+    newline: str = "\n",
+    executable: bool = False,
+) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}-", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            f.write(text)
+        if executable and not IS_WINDOWS:
+            os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def is_wsl() -> bool:

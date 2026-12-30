@@ -57,7 +57,7 @@ from mcx_cli.toolchain import (
     find_jlink_executable,
     resolve_jlink,
 )
-from mcx_cli.utils import IS_WINDOWS, is_wsl, normalize_user_path, wsl_to_win_path
+from mcx_cli.utils import IS_WINDOWS, atomic_write_text, is_wsl, normalize_user_path, wsl_to_win_path
 
 DEFAULT_SDK_PATH = Path("D:/NXP/mcuxpresso-sdk") if IS_WINDOWS else Path("/mnt/d/NXP/mcuxpresso-sdk")
 SDKS_ROOT_PATH = Path("D:/NXP/SDKS") if IS_WINDOWS else Path("/mnt/d/NXP/SDKS")
@@ -65,7 +65,7 @@ FALLBACK_CACHE_DIR = Path.home() / ".cache" / "mcx-cli"
 CONFIG_DIR = Path.home() / ".mcx-cli"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 INDEX_FILENAME = ".mcx_cli_index.db"
-INDEX_SCHEMA_VERSION = "1"
+INDEX_SCHEMA_VERSION = "2"
 DEFAULT_JOBS = 10
 DEFAULT_THEME = "dark"
 DEFAULT_EXAMPLE_DETAIL_LINES = 3
@@ -399,65 +399,6 @@ def load_config() -> AppConfig:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("config root must be a JSON object")
-
-        raw_paths = data.get("sdk_search_paths", [])
-        parsed_paths: List[Path] = []
-        seen = set()
-        if isinstance(raw_paths, list):
-            for item in raw_paths:
-                if not isinstance(item, str) or not item.strip():
-                    continue
-                p = normalize_user_path(item)
-                key = str(p)
-                if key not in seen:
-                    seen.add(key)
-                    parsed_paths.append(p)
-        if not parsed_paths:
-            parsed_paths = default_paths
-
-        raw_def = data.get("default_sdk")
-        default_sdk = normalize_user_path(raw_def) if isinstance(raw_def, str) and raw_def.strip() else None
-
-        raw_jlink = data.get("jlink_path")
-        jlink_path = normalize_user_path(raw_jlink) if isinstance(raw_jlink, str) and raw_jlink.strip() else None
-
-        raw_jobs = data.get("default_jobs", DEFAULT_JOBS)
-        default_jobs = int(raw_jobs) if isinstance(raw_jobs, (int, str)) and int(raw_jobs) >= 1 else DEFAULT_JOBS
-
-        raw_theme = data.get("theme", DEFAULT_THEME)
-        theme = raw_theme.strip().lower() if isinstance(raw_theme, str) and raw_theme.strip().lower() in VALID_THEMES else DEFAULT_THEME
-
-        example_detail_lines = DEFAULT_EXAMPLE_DETAIL_LINES
-        raw_detail_lines = data.get("example_detail_lines", DEFAULT_EXAMPLE_DETAIL_LINES)
-        if not isinstance(raw_detail_lines, bool):
-            try:
-                parsed_detail_lines = int(raw_detail_lines)
-                if MIN_EXAMPLE_DETAIL_LINES <= parsed_detail_lines <= MAX_EXAMPLE_DETAIL_LINES:
-                    example_detail_lines = parsed_detail_lines
-            except (ValueError, TypeError):
-                pass
-
-        parsed_colors: Dict[str, str] = {}
-        raw_colors = data.get("colors")
-        if isinstance(raw_colors, dict):
-            for k, v in raw_colors.items():
-                if k not in VALID_COLOR_KEYS:
-                    continue
-                if isinstance(v, bool):
-                    parsed_colors[k] = "true" if v else "false"
-                elif isinstance(v, str) and v.strip():
-                    parsed_colors[k] = v.strip().lower()
-
-        return AppConfig(
-            sdk_search_paths=parsed_paths,
-            default_sdk=default_sdk,
-            default_jobs=default_jobs,
-            theme=theme,
-            colors=parsed_colors,
-            example_detail_lines=example_detail_lines,
-            jlink_path=jlink_path,
-            from_file=True,
-        )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         print(f"[警告] 读取配置文件失败 ({CONFIG_FILE}): {exc}，将使用内置默认路径。", file=sys.stderr)
         return AppConfig(
@@ -467,9 +408,75 @@ def load_config() -> AppConfig:
             from_file=False,
         )
 
+    raw_paths = data.get("sdk_search_paths", [])
+    parsed_paths: List[Path] = []
+    seen = set()
+    if isinstance(raw_paths, list):
+        for item in raw_paths:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            p = normalize_user_path(item)
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                parsed_paths.append(p)
+    if not parsed_paths:
+        parsed_paths = default_paths
+
+    raw_def = data.get("default_sdk")
+    default_sdk = normalize_user_path(raw_def) if isinstance(raw_def, str) and raw_def.strip() else None
+
+    raw_jlink = data.get("jlink_path")
+    jlink_path = normalize_user_path(raw_jlink) if isinstance(raw_jlink, str) and raw_jlink.strip() else None
+
+    default_jobs = DEFAULT_JOBS
+    raw_jobs = data.get("default_jobs", DEFAULT_JOBS)
+    if not isinstance(raw_jobs, bool):
+        try:
+            parsed_jobs = int(raw_jobs)
+            if parsed_jobs >= 1:
+                default_jobs = parsed_jobs
+        except (ValueError, TypeError):
+            pass
+
+    raw_theme = data.get("theme", DEFAULT_THEME)
+    theme = raw_theme.strip().lower() if isinstance(raw_theme, str) and raw_theme.strip().lower() in VALID_THEMES else DEFAULT_THEME
+
+    example_detail_lines = DEFAULT_EXAMPLE_DETAIL_LINES
+    raw_detail_lines = data.get("example_detail_lines", DEFAULT_EXAMPLE_DETAIL_LINES)
+    if not isinstance(raw_detail_lines, bool):
+        try:
+            parsed_detail_lines = int(raw_detail_lines)
+            if MIN_EXAMPLE_DETAIL_LINES <= parsed_detail_lines <= MAX_EXAMPLE_DETAIL_LINES:
+                example_detail_lines = parsed_detail_lines
+        except (ValueError, TypeError):
+            pass
+
+    parsed_colors: Dict[str, str] = {}
+    raw_colors = data.get("colors")
+    if isinstance(raw_colors, dict):
+        for k, v in raw_colors.items():
+            if k not in VALID_COLOR_KEYS:
+                continue
+            if isinstance(v, bool):
+                parsed_colors[k] = "true" if v else "false"
+            elif isinstance(v, str) and v.strip():
+                parsed_colors[k] = v.strip().lower()
+
+    return AppConfig(
+        sdk_search_paths=parsed_paths,
+        default_sdk=default_sdk,
+        default_jobs=default_jobs,
+        theme=theme,
+        colors=parsed_colors,
+        example_detail_lines=example_detail_lines,
+        jlink_path=jlink_path,
+        from_file=True,
+    )
+
 
 def save_config(cfg: AppConfig) -> Path:
-    """Persist AppConfig to ~/.mcx-cli/config.json."""
+    """Persist AppConfig atomically to ~/.mcx-cli/config.json."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
@@ -486,7 +493,11 @@ def save_config(cfg: AppConfig) -> Path:
     }
     if cfg.colors:
         payload["colors"] = dict(cfg.colors)
-    CONFIG_FILE.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_text(
+        CONFIG_FILE,
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        newline="\n",
+    )
     return CONFIG_FILE
 
 
@@ -636,12 +647,58 @@ def _existing_db_path(sdk: SdkInfo) -> Optional[Path]:
     return None
 
 
-def _examples_dir_mtime(mcuxsdk_dir: Path) -> float:
-    ex_dir = mcuxsdk_dir / "examples"
+def _read_git_head_signature(repo_dir: Path) -> str:
+    """Read lightweight Git HEAD commit/ref signature without spawning a git subprocess."""
+    git_entry: Optional[Path] = None
+    for cand in (repo_dir / ".git", repo_dir.parent / ".git"):
+        if cand.exists():
+            git_entry = cand
+            break
+    if git_entry is None:
+        return ""
+
     try:
-        return ex_dir.stat().st_mtime
+        if git_entry.is_file():
+            first_line = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if not first_line.startswith("gitdir:"):
+                return ""
+            raw_gitdir = first_line[len("gitdir:") :].strip()
+            git_dir = (git_entry.parent / raw_gitdir).resolve()
+        else:
+            git_dir = git_entry
+
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ""
+        head_txt = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if head_txt.startswith("ref:"):
+            ref_rel = head_txt[len("ref:") :].strip()
+            ref_file = git_dir / ref_rel
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                return f"{ref_rel}@{packed.stat().st_mtime_ns}"
+            return ref_rel
+        return head_txt
     except OSError:
-        return 0.0
+        return ""
+
+
+def _sdk_cache_fingerprint(mcuxsdk_dir: Path) -> str:
+    """Compute a fast composite cache invalidation fingerprint for an SDK directory."""
+    parts: List[str] = []
+    for rel in ("examples", "examples/_boards", "MCUX_VERSION"):
+        target = mcuxsdk_dir / rel
+        try:
+            st = target.stat()
+            parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{rel}:0")
+    git_sig = _read_git_head_signature(mcuxsdk_dir)
+    if git_sig:
+        parts.append(f"git:{git_sig}")
+    return "|".join(parts)
 
 
 def _armgcc_explicitly_disabled(board_cfg) -> bool:
@@ -732,7 +789,11 @@ def _parse_all_boards_from_yml(yml_path: Path, mcuxsdk_dir: Path) -> List[Tuple[
     return rows
 
 
-def _query_examples_from_sqlite(db_path: Path, board: str, expected_mtime: float) -> Optional[List[ExampleInfo]]:
+def _query_examples_from_sqlite(
+    db_path: Path,
+    board: str,
+    expected_fingerprint: str,
+) -> Optional[List[ExampleInfo]]:
     if not db_path.is_file():
         return None
     try:
@@ -742,8 +803,7 @@ def _query_examples_from_sqlite(db_path: Path, board: str, expected_mtime: float
         if meta.get("schema_version") != INDEX_SCHEMA_VERSION:
             conn.close()
             return None
-        db_mtime = float(meta.get("examples_mtime", -1))
-        if abs(db_mtime - expected_mtime) > 1e-3:
+        if meta.get("cache_fingerprint") != expected_fingerprint:
             conn.close()
             return None
         rows = cur.execute(
@@ -778,7 +838,7 @@ def build_sdk_sqlite_index(
 ) -> Path:
     assert sdk.mcuxsdk_dir is not None
     examples_root = sdk.mcuxsdk_dir / "examples"
-    ex_mtime = _examples_dir_mtime(sdk.mcuxsdk_dir)
+    cache_fp = _sdk_cache_fingerprint(sdk.mcuxsdk_dir)
 
     yml_files: List[Path] = []
     for root, dirs, files in os.walk(examples_root):
@@ -835,7 +895,7 @@ def build_sdk_sqlite_index(
         meta_rows = [
             ("schema_version", INDEX_SCHEMA_VERSION),
             ("sdk_path", str(sdk.path)),
-            ("examples_mtime", repr(ex_mtime)),
+            ("cache_fingerprint", cache_fp),
             ("generated_at", datetime.now().isoformat()),
             ("total_files", str(total)),
             ("total_entries", str(len(all_rows))),
@@ -857,17 +917,17 @@ def scan_examples_for_board(
 ) -> List[ExampleInfo]:
     if not sdk.mcuxsdk_dir:
         return []
-    ex_mtime = _examples_dir_mtime(sdk.mcuxsdk_dir)
+    cache_fp = _sdk_cache_fingerprint(sdk.mcuxsdk_dir)
 
     if not force_refresh:
         existing = _existing_db_path(sdk)
         if existing:
-            cached = _query_examples_from_sqlite(existing, board, ex_mtime)
+            cached = _query_examples_from_sqlite(existing, board, cache_fp)
             if cached is not None:
                 return cached
 
     db_path = build_sdk_sqlite_index(sdk, progress_cb=progress_cb)
-    loaded = _query_examples_from_sqlite(db_path, board, ex_mtime)
+    loaded = _query_examples_from_sqlite(db_path, board, cache_fp)
     return loaded if loaded is not None else []
 
 
@@ -1256,11 +1316,11 @@ def tui_select_sdk(stdscr, sdks: List[SdkInfo], init_idx: int = 0) -> Tuple[str,
 def tui_show_index_progress(stdscr, sdk: SdkInfo, board: str, force_refresh: bool) -> List[ExampleInfo]:
     """Build or load SQLite index inside the same curses screen without flickering."""
     assert sdk.mcuxsdk_dir is not None
-    ex_mtime = _examples_dir_mtime(sdk.mcuxsdk_dir)
+    cache_fp = _sdk_cache_fingerprint(sdk.mcuxsdk_dir)
     if not force_refresh:
         existing = _existing_db_path(sdk)
         if existing:
-            cached = _query_examples_from_sqlite(existing, board, ex_mtime)
+            cached = _query_examples_from_sqlite(existing, board, cache_fp)
             if cached is not None:
                 return cached
 
@@ -1289,7 +1349,7 @@ def tui_show_index_progress(stdscr, sdk: SdkInfo, board: str, force_refresh: boo
 
     draw_progress(0, 1, 0)
     db_path = build_sdk_sqlite_index(sdk, progress_cb=draw_progress)
-    loaded = _query_examples_from_sqlite(db_path, board, ex_mtime)
+    loaded = _query_examples_from_sqlite(db_path, board, cache_fp)
     return loaded if loaded is not None else []
 
 
@@ -3888,19 +3948,38 @@ def run_init(
                 missing.append(p)
         return valid, missing
 
-    # Non-interactive path via `mcx-cli init <dir1> [dir2 ...]`
-    if sdk_dirs:
-        raw_items: List[str] = []
-        for item in sdk_dirs:
-            raw_items.extend(_split_path_inputs(item))
-        valid_paths, missing_paths = _dedup_paths(raw_items)
-        for mp in missing_paths:
-            print(f"[警告] 目录不存在，已跳过: {mp}")
-        if not valid_paths:
-            print("[错误] 提供的 SDK 目录均不存在，未写入配置。")
-            return 1
+    has_explicit_option = any(
+        opt is not None for opt in (default_sdk, jobs, theme, example_detail_lines, jlink_path)
+    )
 
-        chosen_default = normalize_user_path(default_sdk) if default_sdk else None
+    # Non-interactive path via `mcx-cli init <dir1> ...` OR option-only `mcx-cli init --theme/-j/...`
+    if sdk_dirs or has_explicit_option:
+        if sdk_dirs:
+            raw_items: List[str] = []
+            for item in sdk_dirs:
+                raw_items.extend(_split_path_inputs(item))
+            valid_paths, missing_paths = _dedup_paths(raw_items)
+            for mp in missing_paths:
+                print(f"[警告] 目录不存在，已跳过: {mp}")
+            if not valid_paths:
+                print("[错误] 提供的 SDK 目录均不存在，未写入配置。")
+                return 1
+        else:
+            valid_paths = list(cur_cfg.sdk_search_paths)
+
+        if default_sdk is not None:
+            if default_sdk.strip().lower() in ("", "clear", "none"):
+                chosen_default: Optional[Path] = None
+            else:
+                chosen_default = normalize_user_path(default_sdk)
+                if not chosen_default.is_dir():
+                    print(f"[错误] 指定的默认 SDK 目录不存在: {chosen_default}")
+                    return 1
+                if all(str(p) != str(chosen_default) for p in valid_paths):
+                    valid_paths.append(chosen_default)
+        else:
+            chosen_default = None if sdk_dirs else cur_cfg.default_sdk
+
         chosen_jobs = jobs if jobs is not None else cur_cfg.default_jobs
         chosen_theme = theme if theme in VALID_THEMES else cur_cfg.theme
         chosen_detail_lines = (
@@ -3927,7 +4006,7 @@ def run_init(
             from_file=True,
         )
         sdks = discover_sdks(temp_cfg)
-        if chosen_default is None:
+        if chosen_default is None and sdk_dirs:
             def_item = next((s for s in sdks if s.is_default), None) or next((s for s in sdks if not s.is_legacy), None)
             if def_item is not None:
                 temp_cfg.default_sdk = def_item.path
@@ -4366,16 +4445,25 @@ def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) 
     eff_jobs = jobs if jobs is not None else cfg.default_jobs
     env = build_tool_env(eff_jobs)
     cfg_status = str(CONFIG_FILE) if cfg.from_file else f"{CONFIG_FILE} (未初始化，使用默认路径)"
+    armgcc_val = env.get("ARMGCC_DIR")
+    cmake_bin = shutil.which("cmake", path=env["PATH"])
+    ninja_bin = shutil.which("ninja", path=env["PATH"])
+    ruby_bin = shutil.which("ruby", path=env["PATH"])
+    jlink_exe, _, _ = resolve_jlink(cfg.jlink_path)
+    west_ver = get_west_version()
+
     print(f"Config   : {cfg_status}")
     print(f"Theme    : {cfg.theme}{' (custom colors)' if cfg.colors else ''}")
     print(f"SDK paths: {', '.join(str(p) for p in cfg.sdk_search_paths)}")
     print(f"CPU cores: {os.cpu_count()} | CMAKE_BUILD_PARALLEL_LEVEL={env['CMAKE_BUILD_PARALLEL_LEVEL']}")
-    print(f"ARMGCC_DIR: {env.get('ARMGCC_DIR', 'NOT FOUND')}")
-    if IS_WINDOWS and "ARMGCC_DIR" not in env:
+    print(f"ARMGCC_DIR: {armgcc_val or 'NOT FOUND'}")
+    if IS_WINDOWS and not armgcc_val:
         print("  [提示] MCUXpresso Installer 不会自动配置 ARMGCC_DIR，请手动设置为 Arm GNU Toolchain 解压路径。")
-    print(f"ninja: {shutil.which('ninja', path=env['PATH'])}")
-    print(f"ruby : {shutil.which('ruby', path=env['PATH'])}")
-    print(f"west : {get_west_version() or 'NOT FOUND'}")
+    print(f"cmake: {cmake_bin or 'NOT FOUND'}")
+    print(f"ninja: {ninja_bin or 'NOT FOUND'}")
+    print(f"ruby : {ruby_bin or 'NOT FOUND (optional unless exporting standalone)'}")
+    print(f"jlink: {jlink_exe or 'NOT FOUND (optional unless running mcx-cli flash)'}")
+    print(f"west : {west_ver or 'NOT FOUND'}")
 
     sdks = discover_sdks(cfg)
     print(f"Discovered {len(sdks)} SDKs:")
@@ -4383,17 +4471,33 @@ def run_self_check(jobs: Optional[int] = None, cfg: Optional[AppConfig] = None) 
         db = _existing_db_path(s)
         print(f"  {i}. {'[DEFAULT] ' if s.is_default else ''}{s.name} | {s.version} | boards={s.board_count} | sqlite={db if db else 'not-yet'}")
 
-    kw47_sdk = next((s for s in sdks if "KW47-LOC" in s.name and not s.is_legacy), None)
-    if kw47_sdk:
+    bench_sdk = next((s for s in sdks if s.is_default and not s.is_legacy and s.boards), None) or next(
+        (s for s in sdks if not s.is_legacy and s.boards), None
+    )
+    if bench_sdk:
         t0 = time.monotonic()
-        exs1 = scan_examples_for_board(kw47_sdk, kw47_sdk.boards[0])
+        exs1 = scan_examples_for_board(bench_sdk, bench_sdk.boards[0])
         t1 = time.monotonic()
-        exs2 = scan_examples_for_board(kw47_sdk, kw47_sdk.boards[0])
+        exs2 = scan_examples_for_board(bench_sdk, bench_sdk.boards[0])
         t2 = time.monotonic()
         print(
-            f"SQLite index check ({kw47_sdk.name}): first={len(exs1)} in {(t1 - t0)*1000:.1f} ms, "
-            f"cached={len(exs2)} in {(t2 - t1)*1000:.2f} ms, db={_existing_db_path(kw47_sdk)}"
+            f"SQLite index check ({bench_sdk.name}, board={bench_sdk.boards[0]}): "
+            f"first={len(exs1)} in {(t1 - t0)*1000:.1f} ms, "
+            f"cached={len(exs2)} in {(t2 - t1)*1000:.2f} ms, db={_existing_db_path(bench_sdk)}"
         )
+
+    missing_core: List[str] = []
+    if not armgcc_val:
+        missing_core.append("ARMGCC_DIR")
+    if not cmake_bin:
+        missing_core.append("cmake")
+    if not ninja_bin:
+        missing_core.append("ninja")
+    if not west_ver:
+        missing_core.append("west")
+    if missing_core:
+        print(f"[自检未通过] 缺少核心编译依赖: {', '.join(missing_core)}", file=sys.stderr)
+        return 1
     return 0
 
 

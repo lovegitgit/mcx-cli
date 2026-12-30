@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from mcx_cli.utils import atomic_write_text
+
 PROJECT_META_FILENAME = ".mcx-project.json"
 PROJECT_SCHEMA_VERSION = 1
 
@@ -169,17 +171,7 @@ def resolve_sdk_paths(raw_dir: Path) -> Tuple[Path, Path]:
 
 
 def _atomic_write_text(target: Path, text: str, newline: str, executable: bool = False) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}-", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
-            f.write(text)
-        if executable:
-            os.chmod(tmp_path, 0o755)
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(target, text, newline=newline, executable=executable)
 
 
 def update_build_scripts_sdk(
